@@ -2,27 +2,53 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+import asyncio
+import uuid
+from pathlib import Path
 
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi.responses import FileResponse
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
+
+from app.core.config import settings
 from app.core.constants import AuditAction, CompetitionState, Role
 from app.core.deps import get_current_user, require_roles
 from app.db.session import get_session
-from app.models import Announcement, Competition, ProblemSet, User
+from app.models import (
+    Announcement,
+    BlobObject,
+    Competition,
+    Enrollment,
+    ProblemAttachment,
+    ProblemSet,
+    Submission,
+    Team,
+    User,
+)
 from app.schemas import (
+    AdminSubmissionItem,
     AnnouncementCreate,
     AnnouncementOut,
     CompetitionCreate,
     CompetitionOut,
     CompetitionUpdate,
+    ProblemAttachmentOut,
     ProblemCreate,
     ProblemOut,
+    ProblemUpdate,
     TransitionOut,
     TransitionRequest,
 )
 from app.services import audit
-from app.services.rules import allowed_next_states, validate_transition
+from app.services.notify import notify_users
+from app.services.rules import (
+    PROBLEM_VISIBLE_STATES,
+    allowed_next_states,
+    validate_transition,
+)
+from app.services.storage import get_storage
 
 router = APIRouter(prefix="/competitions", tags=["赛事"])
 
@@ -36,14 +62,41 @@ async def _get_competition(session: AsyncSession, competition_id: str) -> Compet
     return comp
 
 
+async def _get_problem(
+    session: AsyncSession, competition_id: str, problem_id: str
+) -> ProblemSet:
+    stmt = (
+        select(ProblemSet)
+        .where(ProblemSet.id == problem_id, ProblemSet.competition_id == competition_id)
+        .options(selectinload(ProblemSet.attachments))
+    )
+    prob = (await session.execute(stmt)).scalar_one_or_none()
+    if prob is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "题目不存在")
+    return prob
+
+
+def _ensure_not_archived(comp: Competition) -> None:
+    if comp.state == CompetitionState.ARCHIVED.value:
+        raise HTTPException(status.HTTP_409_CONFLICT, "已归档赛事不可修改")
+
+
+async def _release_blob_ref(session: AsyncSession, blob_id: str) -> None:
+    blob = await session.get(BlobObject, blob_id)
+    if blob is not None and blob.ref_count > 0:
+        blob.ref_count -= 1
+
+
 # ───────────────────── 赛事 CRUD ─────────────────────
 @router.get("", response_model=list[CompetitionOut], summary="赛事列表")
 async def list_competitions(
     state: CompetitionState | None = Query(default=None),
     session: AsyncSession = Depends(get_session),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ) -> list[CompetitionOut]:
     stmt = select(Competition).order_by(Competition.created_at.desc())
+    if user.role != Role.ADMIN.value:
+        stmt = stmt.where(Competition.state != CompetitionState.DRAFT.value)
     if state is not None:
         stmt = stmt.where(Competition.state == state.value)
     rows = (await session.execute(stmt)).scalars().all()
@@ -79,9 +132,12 @@ async def create_competition(
 async def get_competition(
     competition_id: str,
     session: AsyncSession = Depends(get_session),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ) -> CompetitionOut:
-    return CompetitionOut.model_validate(await _get_competition(session, competition_id))
+    comp = await _get_competition(session, competition_id)
+    if comp.state == CompetitionState.DRAFT.value and user.role != Role.ADMIN.value:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "草稿赛事仅管理员可见")
+    return CompetitionOut.model_validate(comp)
 
 
 @router.patch("/{competition_id}", response_model=CompetitionOut, summary="编辑赛事")
@@ -114,6 +170,35 @@ async def update_competition(
     )
     await session.flush()
     return CompetitionOut.model_validate(comp)
+
+
+@router.delete("/{competition_id}", status_code=204, summary="删除草稿赛事")
+async def delete_competition(
+    competition_id: str,
+    session: AsyncSession = Depends(get_session),
+    admin: User = Depends(_admin),
+) -> None:
+    comp = await _get_competition(session, competition_id)
+    enr_count = (
+        await session.execute(
+            select(func.count()).select_from(Enrollment).where(Enrollment.competition_id == competition_id)
+        )
+    ).scalar_one()
+    if enr_count > 0:
+        raise HTTPException(status.HTTP_409_CONFLICT, "该赛事已有报名记录，不可删除")
+    if comp.state != CompetitionState.DRAFT.value:
+        raise HTTPException(status.HTTP_409_CONFLICT, "只有草稿状态的赛事可以删除")
+
+    await audit.record(
+        session,
+        action=AuditAction.DELETE,
+        object_type="Competition",
+        object_id=comp.id,
+        actor=admin,
+        before={"title": comp.title, "state": comp.state},
+    )
+    await session.delete(comp)
+    await session.flush()
 
 
 # ───────────────────── 生命周期 ─────────────────────
@@ -161,7 +246,7 @@ async def create_announcement(
     session: AsyncSession = Depends(get_session),
     admin: User = Depends(_admin),
 ) -> AnnouncementOut:
-    await _get_competition(session, competition_id)
+    comp = await _get_competition(session, competition_id)
     ann = Announcement(competition_id=competition_id, published_by=admin.id, **payload.model_dump())
     session.add(ann)
     await session.flush()
@@ -172,6 +257,18 @@ async def create_announcement(
         object_id=ann.id,
         actor=admin,
         after={"title": ann.title},
+    )
+    recipient_ids = (
+        await session.execute(
+            select(User.id).where(User.is_active.is_(True), User.role != Role.ADMIN.value)
+        )
+    ).scalars().all()
+    await notify_users(
+        session,
+        recipient_ids=recipient_ids,
+        competition_id=competition_id,
+        title=f"新公告：{ann.title}",
+        body=f"赛事：{comp.title}\n\n{ann.body}",
     )
     return AnnouncementOut.model_validate(ann)
 
@@ -193,6 +290,44 @@ async def list_announcements(
     )
     rows = (await session.execute(stmt)).scalars().all()
     return [AnnouncementOut.model_validate(a) for a in rows]
+
+
+@router.post(
+    "/{competition_id}/announcements/{announcement_id}/withdraw",
+    response_model=AnnouncementOut,
+    summary="撤回公告",
+)
+async def withdraw_announcement(
+    competition_id: str,
+    announcement_id: str,
+    session: AsyncSession = Depends(get_session),
+    admin: User = Depends(_admin),
+) -> AnnouncementOut:
+    await _get_competition(session, competition_id)
+    ann = (
+        await session.execute(
+            select(Announcement).where(
+                Announcement.id == announcement_id,
+                Announcement.competition_id == competition_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if ann is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "公告不存在")
+
+    before = {"is_withdrawn": ann.is_withdrawn}
+    ann.is_withdrawn = True
+    await audit.record(
+        session,
+        action=AuditAction.UPDATE,
+        object_type="Announcement",
+        object_id=ann.id,
+        actor=admin,
+        before=before,
+        after={"is_withdrawn": True},
+    )
+    await session.flush()
+    return AnnouncementOut.model_validate(ann)
 
 
 # ───────────────────── 题目 ─────────────────────
@@ -222,6 +357,7 @@ async def create_problem(
     prob = ProblemSet(competition_id=competition_id, **payload.model_dump())
     session.add(prob)
     await session.flush()
+    await session.refresh(prob, ["attachments"])
     return ProblemOut.model_validate(prob)
 
 
@@ -231,8 +367,292 @@ async def list_problems(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> list[ProblemOut]:
-    stmt = select(ProblemSet).where(ProblemSet.competition_id == competition_id)
+    comp = await _get_competition(session, competition_id)
+    if user.role != Role.ADMIN.value and comp.state not in PROBLEM_VISIBLE_STATES:
+        return []
+
+    stmt = (
+        select(ProblemSet)
+        .where(ProblemSet.competition_id == competition_id)
+        .options(selectinload(ProblemSet.attachments))
+    )
     if user.role != Role.ADMIN.value:
         stmt = stmt.where(ProblemSet.is_published.is_(True))
     rows = (await session.execute(stmt.order_by(ProblemSet.code))).scalars().all()
     return [ProblemOut.model_validate(p) for p in rows]
+
+
+@router.patch(
+    "/{competition_id}/problems/{problem_id}",
+    response_model=ProblemOut,
+    summary="编辑题目",
+)
+async def update_problem(
+    competition_id: str,
+    problem_id: str,
+    payload: ProblemUpdate,
+    session: AsyncSession = Depends(get_session),
+    admin: User = Depends(_admin),
+) -> ProblemOut:
+    comp = await _get_competition(session, competition_id)
+    _ensure_not_archived(comp)
+    prob = await _get_problem(session, competition_id, problem_id)
+
+    changes = payload.model_dump(exclude_unset=True)
+    if not changes:
+        return ProblemOut.model_validate(prob)
+
+    before = {k: getattr(prob, k) for k in changes}
+    for k, v in changes.items():
+        setattr(prob, k, v)
+
+    await audit.record(
+        session,
+        action=AuditAction.UPDATE,
+        object_type="ProblemSet",
+        object_id=prob.id,
+        actor=admin,
+        before=before,
+        after=changes,
+    )
+    await session.flush()
+    return ProblemOut.model_validate(prob)
+
+
+@router.delete(
+    "/{competition_id}/problems/{problem_id}",
+    status_code=204,
+    summary="删除题目",
+)
+async def delete_problem(
+    competition_id: str,
+    problem_id: str,
+    session: AsyncSession = Depends(get_session),
+    admin: User = Depends(_admin),
+) -> None:
+    comp = await _get_competition(session, competition_id)
+    _ensure_not_archived(comp)
+    prob = await _get_problem(session, competition_id, problem_id)
+
+    for att in prob.attachments:
+        await _release_blob_ref(session, att.blob_id)
+
+    await audit.record(
+        session,
+        action=AuditAction.DELETE,
+        object_type="ProblemSet",
+        object_id=prob.id,
+        actor=admin,
+        before={"competition_id": competition_id, "code": prob.code, "title": prob.title},
+    )
+    await session.delete(prob)
+    await session.flush()
+
+
+@router.post(
+    "/{competition_id}/problems/{problem_id}/attachments",
+    response_model=ProblemAttachmentOut,
+    status_code=201,
+    summary="上传赛题附件",
+)
+async def upload_problem_attachment(
+    competition_id: str,
+    problem_id: str,
+    file: UploadFile = File(...),
+    session: AsyncSession = Depends(get_session),
+    admin: User = Depends(_admin),
+) -> ProblemAttachmentOut:
+    comp = await _get_competition(session, competition_id)
+    _ensure_not_archived(comp)
+    prob = await _get_problem(session, competition_id, problem_id)
+
+    name = file.filename or "unnamed"
+    ext = Path(name).suffix.lower()
+    if ext not in settings.allowed_extensions:
+        raise HTTPException(
+            status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            f"不支持的文件类型 {ext}，允许：{', '.join(sorted(settings.allowed_extensions))}",
+        )
+
+    storage = get_storage()
+    storage_key = f"{uuid.uuid4().hex}{ext}"
+
+    await file.seek(0)
+    try:
+        md5, size = await asyncio.to_thread(
+            storage.put_fileobj,
+            storage_key,
+            file.file,
+            max_bytes=settings.max_upload_bytes,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            f"文件超过上限 {settings.max_upload_bytes // (1024 * 1024)} MB",
+        ) from exc
+
+    if size == 0:
+        storage.delete(storage_key)
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "文件为空")
+
+    blob = (
+        await session.execute(
+            select(BlobObject).where(BlobObject.md5 == md5, BlobObject.size_bytes == size)
+        )
+    ).scalar_one_or_none()
+
+    if blob is None:
+        blob = BlobObject(
+            md5=md5,
+            size_bytes=size,
+            storage_key=storage_key,
+            original_name=name,
+            mime_type=file.content_type,
+            ref_count=1,
+        )
+        session.add(blob)
+        await session.flush()
+    else:
+        blob.ref_count += 1
+        storage.delete(storage_key)
+
+    att = ProblemAttachment(
+        problem_id=prob.id,
+        blob_id=blob.id,
+        display_name=name,
+        file_size=size,
+        mime_type=file.content_type,
+        uploaded_by=admin.id,
+    )
+    session.add(att)
+    await session.flush()
+
+    await audit.record(
+        session,
+        action=AuditAction.CREATE,
+        object_type="ProblemAttachment",
+        object_id=att.id,
+        actor=admin,
+        after={"problem_id": prob.id, "display_name": name, "file_size": size, "md5": md5},
+    )
+    return ProblemAttachmentOut.model_validate(att)
+
+
+@router.delete(
+    "/{competition_id}/problems/{problem_id}/attachments/{attachment_id}",
+    status_code=204,
+    summary="删除赛题附件",
+)
+async def delete_problem_attachment(
+    competition_id: str,
+    problem_id: str,
+    attachment_id: str,
+    session: AsyncSession = Depends(get_session),
+    admin: User = Depends(_admin),
+) -> None:
+    comp = await _get_competition(session, competition_id)
+    _ensure_not_archived(comp)
+    await _get_problem(session, competition_id, problem_id)
+
+    att = (
+        await session.execute(
+            select(ProblemAttachment).where(
+                ProblemAttachment.id == attachment_id,
+                ProblemAttachment.problem_id == problem_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if att is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "附件不存在")
+
+    await _release_blob_ref(session, att.blob_id)
+    await audit.record(
+        session,
+        action=AuditAction.DELETE,
+        object_type="ProblemAttachment",
+        object_id=att.id,
+        actor=admin,
+        before={"problem_id": problem_id, "display_name": att.display_name},
+    )
+    await session.delete(att)
+    await session.flush()
+
+
+@router.get(
+    "/{competition_id}/problems/{problem_id}/attachments/{attachment_id}/download",
+    summary="下载赛题附件",
+)
+async def download_problem_attachment(
+    competition_id: str,
+    problem_id: str,
+    attachment_id: str,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> FileResponse:
+    comp = await _get_competition(session, competition_id)
+    prob = await _get_problem(session, competition_id, problem_id)
+
+    if user.role != Role.ADMIN.value:
+        if comp.state not in PROBLEM_VISIBLE_STATES or not prob.is_published:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "当前无权下载该赛题附件")
+
+    att = (
+        await session.execute(
+            select(ProblemAttachment).where(
+                ProblemAttachment.id == attachment_id,
+                ProblemAttachment.problem_id == problem_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if att is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "附件不存在")
+
+    blob = await session.get(BlobObject, att.blob_id)
+    if blob is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "文件对象不存在")
+
+    file_path = get_storage().path_of(blob.storage_key)
+    if not file_path.is_file():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "文件不存在于存储中")
+
+    return FileResponse(
+        path=file_path,
+        filename=att.display_name,
+        media_type=att.mime_type or blob.mime_type or "application/octet-stream",
+    )
+
+
+# ───────────────────── 提交列表（管理员）─────────────────────
+@router.get(
+    "/{competition_id}/submissions",
+    response_model=list[AdminSubmissionItem],
+    summary="赛事全部作品提交列表（管理员）",
+)
+async def list_competition_submissions(
+    competition_id: str,
+    session: AsyncSession = Depends(get_session),
+    _admin: User = Depends(_admin),
+) -> list[AdminSubmissionItem]:
+    await _get_competition(session, competition_id)
+    stmt = (
+        select(Submission, Enrollment, Team)
+        .join(Enrollment, Submission.enrollment_id == Enrollment.id)
+        .join(Team, Enrollment.team_id == Team.id)
+        .where(Enrollment.competition_id == competition_id)
+        .options(selectinload(Submission.versions))
+        .order_by(Submission.submitted_at.desc(), Submission.created_at.desc())
+    )
+    rows = (await session.execute(stmt)).all()
+    return [
+        AdminSubmissionItem(
+            id=sub.id,
+            enrollment_id=enr.id,
+            team_id=team.id,
+            team_name=team.name,
+            team_school=team.school,
+            status=sub.status,
+            version_count=len(sub.versions),
+            submitted_at=sub.submitted_at,
+        )
+        for sub, enr, team in rows
+    ]

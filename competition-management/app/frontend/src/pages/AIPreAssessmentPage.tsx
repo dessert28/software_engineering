@@ -169,11 +169,17 @@ export default function AIPreAssessmentPage() {
 
   const reviewColumns: ColumnsType<AIReviewOut> = [
     {
-      title: '版本 ID',
-      dataIndex: 'version_id',
-      width: 150,
-      ellipsis: true,
-      render: (v: string) => v.slice(0, 8),
+      title: '作品',
+      dataIndex: 'team_name',
+      width: 200,
+      render: (v: string | null, r: AIReviewOut) => (
+        <Space direction="vertical" size={0}>
+          <Typography.Text>{v ?? '（未命名作品）'}</Typography.Text>
+          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+            版本 {r.version_id.slice(0, 8)}
+          </Typography.Text>
+        </Space>
+      ),
     },
     {
       title: '评估级别',
@@ -276,6 +282,12 @@ export default function AIPreAssessmentPage() {
   ]
 
   const taskColumns: ColumnsType<ReviewTask> = [
+    {
+      title: '作品编号（匿名）',
+      dataIndex: 'material_ref',
+      width: 140,
+      render: (v: string | null) => (v ? v.slice(0, 10) : '—'),
+    },
     { title: '任务 ID', dataIndex: 'id', width: 150, ellipsis: true },
     { title: '赛事 ID', dataIndex: 'competition_id', width: 150, ellipsis: true },
     {

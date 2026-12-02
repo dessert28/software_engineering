@@ -9,6 +9,8 @@ const DEMO_ACCOUNTS = [
   { email: 'admin@example.edu', label: '管理员' },
   { email: 'teacher@example.edu', label: '指导教师' },
   { email: 'judge@example.edu', label: '评审专家' },
+  { email: 'captain@example.edu', label: '学生队长' },
+  { email: 'member@example.edu', label: '学生队员' },
 ]
 
 export default function LoginPage() {

@@ -37,6 +37,7 @@ archive/_acl-recovery/
 
 # ── 整理过程产物 ──────────────────────────────────────────
 _baseline_before.csv
+competition-management.zip
 
 # ── 报告排版自查截图 ───────────────────────────────────────
 # 逐页 PNG 仅为复现排版问题，体积大且可再生
@@ -58,5 +59,6 @@ pip-unpack-*/
 # ── pytest / 自检产生的临时目录（内含数据库与上传文件） ─────
 mmcm-test-*/
 ai-engine-check-*/
+seedcheck-*/
 coldstart_*.db
 pytest-of-*/

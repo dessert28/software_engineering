@@ -32,6 +32,7 @@ from app.models import (
 )
 from app.schemas import CalculateResponse, ResultOut
 from app.services import audit
+from app.services.notify import notify_users
 from app.services.rules import aggregate_scores, assign_ranks
 
 router = APIRouter(tags=["结果"])
@@ -210,6 +211,22 @@ async def publish_results(
         actor=admin,
         after={"published": len(rows)},
     )
+    for r in rows:
+        member_ids = (
+            await session.execute(
+                select(TeamMember.user_id).where(TeamMember.team_id == r.team_id)
+            )
+        ).scalars().all()
+        await notify_users(
+            session,
+            recipient_ids=member_ids,
+            competition_id=competition_id,
+            title=f"成绩已发布：{comp.title}",
+            body=(
+                f"队伍「{r.team_name}」最终得分 {r.final_score:.2f}，"
+                f"第 {r.rank or '-'} 名，奖项：{r.award or '无'}。"
+            ),
+        )
     await session.flush()
     return [ResultOut.model_validate(r) for r in rows]
 

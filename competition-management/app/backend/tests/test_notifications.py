@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from tests.conftest import login
+from tests.test_flow import _transition, prepare_reviewable
 
 
 async def _broadcast(client, headers, role="CAPTAIN", **overrides):
@@ -168,3 +169,145 @@ class TestAdminList:
     async def test_non_admin_cannot_list_all(self, client, captain_headers):
         resp = await client.get("/api/notifications", headers=captain_headers)
         assert resp.status_code == 403
+
+    async def test_unread_only_filter_on_admin_list(
+        self, client, admin_headers, captain_headers
+    ):
+        captain_id = await _my_id(client, captain_headers)
+        created = await client.post(
+            "/api/notifications",
+            json={"recipient_id": captain_id, "title": "第一条私信", "body": "内容1"},
+            headers=admin_headers,
+        )
+        nid = created.json()[0]["id"]
+        await client.post(
+            "/api/notifications",
+            json={"recipient_id": captain_id, "title": "第二条私信", "body": "内容2"},
+            headers=admin_headers,
+        )
+        await client.post(f"/api/notifications/{nid}/read", headers=captain_headers)
+
+        unread = await client.get(
+            "/api/notifications", params={"unread_only": "true"}, headers=admin_headers
+        )
+        assert unread.status_code == 200
+        assert [n["title"] for n in unread.json()] == ["第二条私信"]
+
+
+class TestRecipientsReadAllAllRoleAndDelete:
+    async def test_recipients_endpoint_permissions_and_fields(
+        self, client, admin_headers, captain_headers
+    ):
+        assert (
+            await client.get("/api/notifications/recipients", headers=captain_headers)
+        ).status_code == 403
+
+        resp = await client.get("/api/notifications/recipients", headers=admin_headers)
+        assert resp.status_code == 200
+        emails = {u["email"]: u for u in resp.json()}
+        assert "captain@test.edu" in emails
+        assert emails["captain@test.edu"]["name"] == "队长"
+
+    async def test_all_broadcast_creates_independent_per_user_notifications(
+        self, client, admin_headers, captain_headers
+    ):
+        resp = await client.post(
+            "/api/notifications",
+            json={"target_role": "ALL", "title": "全员停机维护通知", "body": "今晚升级"},
+            headers=admin_headers,
+        )
+        assert resp.status_code == 201, resp.text
+        rows = resp.json()
+        # conftest 中有 5 个活跃账号，每人一条且带收件人姓名/邮箱
+        assert len(rows) == 5
+        assert all(r["target_role"] == "ALL" and r["recipient_id"] for r in rows)
+        assert all(r["recipient_name"] and r["recipient_email"] for r in rows)
+
+        cap_mine = (await client.get("/api/notifications/mine", headers=captain_headers)).json()
+        assert len(cap_mine) == 1
+        await client.post(f"/api/notifications/{cap_mine[0]['id']}/read", headers=captain_headers)
+
+        member_headers = await login(client, "member@test.edu")
+        mem_count = (
+            await client.get("/api/notifications/mine/unread-count", headers=member_headers)
+        ).json()
+        assert mem_count == {"count": 1}
+
+    async def test_mark_all_read_clears_unread_count(
+        self, client, admin_headers, captain_headers
+    ):
+        captain_id = await _my_id(client, captain_headers)
+        await client.post(
+            "/api/notifications",
+            json={"recipient_id": captain_id, "title": "消息A", "body": "a"},
+            headers=admin_headers,
+        )
+        await _broadcast(client, admin_headers, role="CAPTAIN", title="消息B")
+
+        before = (
+            await client.get("/api/notifications/mine/unread-count", headers=captain_headers)
+        ).json()
+        assert before == {"count": 2}
+
+        res = await client.post("/api/notifications/mine/read-all", headers=captain_headers)
+        assert res.status_code == 200, res.text
+        assert res.json() == {"updated": 2}
+
+        after = (
+            await client.get("/api/notifications/mine/unread-count", headers=captain_headers)
+        ).json()
+        assert after == {"count": 0}
+
+    async def test_delete_notification_and_audit(
+        self, client, admin_headers, captain_headers
+    ):
+        created = await _broadcast(client, admin_headers, title="待删除通知")
+        nid = created.json()[0]["id"]
+
+        assert (
+            await client.delete(f"/api/notifications/{nid}", headers=captain_headers)
+        ).status_code == 403
+
+        deleted = await client.delete(f"/api/notifications/{nid}", headers=admin_headers)
+        assert deleted.status_code == 204
+        assert (await client.get("/api/notifications", headers=admin_headers)).json() == []
+
+
+class TestAutomaticBusinessNotifications:
+    async def test_announcement_enrollment_review_and_result_send_notifications(
+        self, client, admin_headers, captain_headers, judge_headers
+    ):
+        comp_id, sub_id, judge_id = await prepare_reviewable(
+            client, admin_headers, captain_headers
+        )
+        await client.post(
+            f"/api/competitions/{comp_id}/announcements",
+            json={"title": "评审即将开始", "body": "请各队留意后续通知"},
+            headers=admin_headers,
+        )
+        task = (
+            await client.post(
+                "/api/review-tasks",
+                json={"competition_id": comp_id, "submission_id": sub_id, "reviewer_id": judge_id},
+                headers=admin_headers,
+            )
+        ).json()
+        await client.post(
+            f"/api/review-tasks/{task['id']}/score",
+            json={"dimension": {"modeling": 90, "solving": 85, "writing": 88}, "comment": "论证严谨，结论清晰完整。"},
+            headers=judge_headers,
+        )
+        await _transition(client, admin_headers, comp_id, "RESULT_PENDING")
+        await client.post(f"/api/competitions/{comp_id}/results/calculate", headers=admin_headers)
+        await client.post(f"/api/competitions/{comp_id}/results/publish", headers=admin_headers)
+
+        cap_notes = (await client.get("/api/notifications/mine", headers=captain_headers)).json()
+        cap_titles = [n["title"] for n in cap_notes]
+        assert any("报名审核结果" in t for t in cap_titles)
+        assert any("新公告：评审即将开始" in t for t in cap_titles)
+        assert any("成绩已发布" in t for t in cap_titles)
+
+        judge_notes = (await client.get("/api/notifications/mine", headers=judge_headers)).json()
+        judge_titles = [n["title"] for n in judge_notes]
+        assert any("新评审任务" in t for t in judge_titles)
+        assert any("新公告：评审即将开始" in t for t in judge_titles)

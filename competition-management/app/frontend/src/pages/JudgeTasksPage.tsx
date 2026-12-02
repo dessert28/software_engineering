@@ -24,9 +24,11 @@ export default function JudgeTasksPage() {
   const [active, setActive] = useState<ReviewTask | null>(null)
   const tasks = useQuery({ queryKey: ['my-tasks'], queryFn: api.myTasks })
 
-  const pending = (tasks.data ?? []).filter((t) => t.status !== 'SUBMITTED')
+  const pending = (tasks.data ?? []).filter((t) => t.status !== 'SUBMITTED' && t.status !== 'REPLACED')
   const done = (tasks.data ?? []).filter((t) => t.status === 'SUBMITTED')
-  const rate = tasks.data?.length ? Math.round((done.length / tasks.data.length) * 100) : 0
+  const replaced = (tasks.data ?? []).filter((t) => t.status === 'REPLACED')
+  const activeTotal = pending.length + done.length
+  const rate = activeTotal ? Math.round((done.length / activeTotal) * 100) : 0
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
@@ -92,6 +94,22 @@ export default function JudgeTasksPage() {
         />
       </Card>
 
+      {replaced.length > 0 && (
+        <Card title="已替换" size="small">
+          <List
+            dataSource={replaced}
+            renderItem={(t) => (
+              <List.Item>
+                <Space>
+                  <Tag>{t.material_ref}</Tag>
+                  <Typography.Text type="secondary">{TASK_LABEL[t.status] ?? '已替换'}</Typography.Text>
+                </Space>
+              </List.Item>
+            )}
+          />
+        </Card>
+      )}
+
       <ScoreModal task={active} onClose={() => setActive(null)} />
     </Space>
   )
@@ -102,12 +120,31 @@ function ScoreModal({ task, onClose }: { task: ReviewTask | null; onClose: () =>
   const qc = useQueryClient()
   const [form] = Form.useForm<Record<string, number>>()
   const [comment, setComment] = useState('')
+  const [downloading, setDownloading] = useState(false)
 
   const material = useQuery({
     queryKey: ['material', task?.id],
     queryFn: () => api.material(task!.id),
     enabled: !!task,
   })
+
+  const handleDownload = async () => {
+    if (!task) return
+    setDownloading(true)
+    try {
+      const { blob, fileName } = await api.downloadMaterial(task.id)
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = fileName
+      a.click()
+      URL.revokeObjectURL(url)
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '下载失败')
+    } finally {
+      setDownloading(false)
+    }
+  }
 
   const submit = useMutation({
     mutationFn: (dimension: Record<string, number>) => api.score(task!.id, dimension, comment),
@@ -138,7 +175,21 @@ function ScoreModal({ task, onClose }: { task: ReviewTask | null; onClose: () =>
           <Descriptions size="small" column={2} bordered>
             <Descriptions.Item label="作品编号">{material.data.problem_code}</Descriptions.Item>
             <Descriptions.Item label="版本">v{material.data.version_no}</Descriptions.Item>
-            <Descriptions.Item label="文件">{material.data.file_name ?? '—'}</Descriptions.Item>
+            <Descriptions.Item label="文件">
+              <Space>
+                <span>{material.data.file_name ?? '—'}</span>
+                <Button
+                  size="small"
+                  type="link"
+                  style={{ padding: 0 }}
+                  disabled={!material.data.file_name}
+                  loading={downloading}
+                  onClick={handleDownload}
+                >
+                  下载匿名材料
+                </Button>
+              </Space>
+            </Descriptions.Item>
             <Descriptions.Item label="大小">{formatBytes(material.data.file_size)}</Descriptions.Item>
           </Descriptions>
 

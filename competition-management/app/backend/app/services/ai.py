@@ -476,6 +476,18 @@ async def evaluate_escalations(
         )
     ).scalars().all()
     created: list[ReviewEscalation] = []
+    # 已触发过的 (submission, rule) 先查出来，避免重复写入；
+    # 早先的实现在命中唯一约束时 session.rollback()，会把同事务里的对象全部过期，
+    # 后续访问 submission.id 触发异步懒加载直接炸 MissingGreenlet。
+    existing_keys: set[tuple[str, str]] = set(
+        (
+            await session.execute(
+                select(ReviewEscalation.submission_id, ReviewEscalation.rule_code).where(
+                    ReviewEscalation.competition_id == competition.id
+                )
+            )
+        ).all()
+    )
 
     for submission in submissions:
         tasks = (
@@ -590,6 +602,9 @@ async def evaluate_escalations(
             )
 
         for code, observed, action, score_id in triggered:
+            key = (submission.id, code.value)
+            if key in existing_keys:
+                continue  # 同一作品同一规则只触发一次
             row = ReviewEscalation(
                 competition_id=competition.id,
                 submission_id=submission.id,
@@ -602,12 +617,14 @@ async def evaluate_escalations(
                 ai_review_id=ai.id if ai is not None else None,
                 triggered_by_score_id=score_id,
             )
-            session.add(row)
             try:
-                await session.flush()
+                # 用 SAVEPOINT 兜底并发写入：失败只回滚这一行，不影响外层事务
+                async with session.begin_nested():
+                    session.add(row)
+                    await session.flush()
             except IntegrityError:
-                await session.rollback()
-                continue  # 同一作品同一规则只触发一次
+                continue
+            existing_keys.add(key)
             created.append(row)
             await audit.record(
                 session,

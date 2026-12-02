@@ -28,6 +28,7 @@ from app.schemas import (
     TeamOut,
 )
 from app.services import audit
+from app.services.notify import notify_users
 
 router = APIRouter(tags=["队伍与报名"])
 
@@ -39,6 +40,7 @@ async def _load_team(session: AsyncSession, team_id: str) -> Team:
         select(Team)
         .where(Team.id == team_id)
         .options(selectinload(Team.members).selectinload(TeamMember.user))
+        .execution_options(populate_existing=True)
     )
     team = (await session.execute(stmt)).scalar_one_or_none()
     if team is None:
@@ -88,9 +90,12 @@ async def create_team(
 async def get_team(
     team_id: str,
     session: AsyncSession = Depends(get_session),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ) -> TeamOut:
-    return TeamOut.model_validate(await _load_team(session, team_id))
+    team = await _load_team(session, team_id)
+    if user.role != Role.ADMIN.value and not any(m.user_id == user.id for m in team.members):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "无权查看其他队伍详情")
+    return TeamOut.model_validate(team)
 
 
 @router.get("/teams", response_model=list[TeamOut], summary="我所在的队伍")
@@ -102,7 +107,7 @@ async def list_my_teams(
         select(Team)
         .join(TeamMember, TeamMember.team_id == Team.id)
         .where(TeamMember.user_id == user.id)
-        .options(selectinload(Team.members))
+        .options(selectinload(Team.members).selectinload(TeamMember.user))
     )
     rows = (await session.execute(stmt)).scalars().unique().all()
     return [TeamOut.model_validate(t) for t in rows]
@@ -187,6 +192,12 @@ async def create_enrollment(
         raise HTTPException(status.HTTP_409_CONFLICT, "当前不在报名开放期")
 
     team = await _load_team(session, payload.team_id)
+    is_captain = any(
+        m.user_id == user.id and m.role_in_team == TeamMemberRole.CAPTAIN.value
+        for m in team.members
+    )
+    if not is_captain and user.role != Role.ADMIN.value:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "只有队长或管理员可以提交报名")
     if team.competition_id != payload.competition_id:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "队伍不属于该赛事")
 
@@ -225,7 +236,11 @@ async def list_enrollments(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> list[EnrollmentOut]:
-    stmt = select(Enrollment).order_by(Enrollment.created_at.desc())
+    stmt = (
+        select(Enrollment)
+        .options(selectinload(Enrollment.team))
+        .order_by(Enrollment.created_at.desc())
+    )
     if competition_id:
         stmt = stmt.where(Enrollment.competition_id == competition_id)
 
@@ -250,7 +265,13 @@ async def review_enrollment(
     session: AsyncSession = Depends(get_session),
     admin: User = Depends(_admin),
 ) -> EnrollmentOut:
-    enr = await session.get(Enrollment, enrollment_id)
+    enr = (
+        await session.execute(
+            select(Enrollment)
+            .where(Enrollment.id == enrollment_id)
+            .options(selectinload(Enrollment.team))
+        )
+    ).scalar_one_or_none()
     if enr is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "报名记录不存在")
 
@@ -268,6 +289,27 @@ async def review_enrollment(
         actor=admin,
         before=before,
         after={"status": enr.status, "comment": payload.comment},
+    )
+    comp = await session.get(Competition, enr.competition_id)
+    member_ids = (
+        await session.execute(
+            select(TeamMember.user_id).where(TeamMember.team_id == enr.team_id)
+        )
+    ).scalars().all()
+    status_label = {
+        EnrollmentStatus.APPROVED.value: "已通过",
+        EnrollmentStatus.REJECTED.value: "未通过",
+        EnrollmentStatus.NEEDS_INFO.value: "需补充材料",
+    }.get(enr.status, enr.status)
+    body = f"赛事：{comp.title if comp else enr.competition_id}\n队伍：{enr.team_name or enr.team_id}\n审核状态：{status_label}"
+    if payload.comment:
+        body += f"\n审核意见：{payload.comment}"
+    await notify_users(
+        session,
+        recipient_ids=member_ids,
+        competition_id=enr.competition_id,
+        title=f"报名审核结果：{status_label}",
+        body=body,
     )
     await session.flush()
     return EnrollmentOut.model_validate(enr)

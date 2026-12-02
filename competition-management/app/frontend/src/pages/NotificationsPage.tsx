@@ -1,16 +1,22 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   App,
+  Badge,
   Button,
   Card,
+  Descriptions,
   Empty,
   Form,
   Input,
+  Modal,
+  Popconfirm,
   Radio,
   Select,
   Space,
   Table,
+  Tabs,
   Tag,
   Typography,
 } from 'antd'
@@ -25,11 +31,13 @@ const ROLE_OPTIONS = ['ADMIN', 'JUDGE', 'TEACHER', 'CAPTAIN', 'MEMBER'].map((r) 
   label: ROLE_LABEL[r] ?? r,
 }))
 
+const ADMIN_ROLE_FILTER_OPTIONS = [{ value: 'ALL', label: '全体用户' }, ...ROLE_OPTIONS]
+
 interface SendForm {
   title: string
   body?: string
   competition_id?: string
-  targetType: 'role' | 'user'
+  targetType: 'all' | 'role' | 'user'
   target_role?: string
   recipient_id?: string
 }
@@ -40,18 +48,35 @@ export default function NotificationsPage() {
   const { message } = App.useApp()
   const qc = useQueryClient()
   const [form] = Form.useForm<SendForm>()
+
   const [scope, setScope] = useState<'mine' | 'all'>('mine')
   const [unreadOnly, setUnreadOnly] = useState(false)
+  const [filterCid, setFilterCid] = useState<string | undefined>()
+  const [filterRole, setFilterRole] = useState<string | undefined>()
+  const [sendOpen, setSendOpen] = useState(false)
+  const [markingId, setMarkingId] = useState<string | null>(null)
+  const [deletingId, setDeletingId] = useState<string | null>(null)
+  const [detail, setDetail] = useState<{ item: Notification; from: 'mine' | 'all' } | null>(null)
 
   const comps = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
+  const unread = useQuery({ queryKey: ['unread-count'], queryFn: api.unreadCount })
+  const recipients = useQuery({
+    queryKey: ['notification-recipients'],
+    queryFn: api.notificationRecipients,
+    enabled: isAdmin && sendOpen,
+  })
   const mine = useQuery({
     queryKey: ['notifications', 'mine', unreadOnly],
     queryFn: () => api.myNotifications(unreadOnly),
-    enabled: scope === 'mine',
   })
   const all = useQuery({
-    queryKey: ['notifications', 'all'],
-    queryFn: () => api.allNotifications(),
+    queryKey: ['notifications', 'all', filterCid ?? '', filterRole ?? '', unreadOnly],
+    queryFn: () =>
+      api.allNotifications({
+        competition_id: filterCid,
+        role: filterRole,
+        unread_only: unreadOnly,
+      }),
     enabled: isAdmin && scope === 'all',
   })
 
@@ -62,8 +87,18 @@ export default function NotificationsPage() {
 
   const markRead = useMutation({
     mutationFn: (id: string) => api.markNotificationRead(id),
-    onSuccess: () => {
-      message.success('已标记为已读')
+    onSuccess: (updated) => {
+      setDetail((prev) => (prev && prev.item.id === updated.id ? { ...prev, item: updated } : prev))
+      invalidate()
+    },
+    onError: (e: Error) => message.error(e.message),
+    onSettled: () => setMarkingId(null),
+  })
+
+  const markAllRead = useMutation({
+    mutationFn: () => api.markAllNotificationsRead(),
+    onSuccess: (res) => {
+      message.success(res.updated ? `已将 ${res.updated} 条通知标记为已读` : '当前没有未读通知')
       invalidate()
     },
     onError: (e: Error) => message.error(e.message),
@@ -75,41 +110,112 @@ export default function NotificationsPage() {
         title: v.title,
         body: v.body,
         competition_id: v.competition_id,
-        target_role: v.targetType === 'role' ? v.target_role : undefined,
+        target_role:
+          v.targetType === 'all' ? 'ALL' : v.targetType === 'role' ? v.target_role : undefined,
         recipient_id: v.targetType === 'user' ? v.recipient_id : undefined,
       }),
     onSuccess: (rows) => {
       message.success(`已发送 ${rows.length} 条通知`)
+      setSendOpen(false)
       form.resetFields()
+      setScope('all')
       invalidate()
     },
     onError: (e: Error) => message.error(e.message),
   })
 
-  const rows = scope === 'mine' ? mine.data ?? [] : all.data ?? []
+  const deleteNote = useMutation({
+    mutationFn: (id: string) => api.deleteNotification(id),
+    onSuccess: () => {
+      message.success('通知已删除')
+      invalidate()
+    },
+    onError: (e: Error) => message.error(e.message),
+    onSettled: () => setDeletingId(null),
+  })
+
+  const mineRows = useMemo(() => {
+    const list = mine.data ?? []
+    return filterCid ? list.filter((n) => n.competition_id === filterCid) : list
+  }, [mine.data, filterCid])
+
+  const allRows = all.data ?? []
+  const unreadTotal = unread.data?.count ?? 0
+
   const compTitle = (id: string | null) =>
     id ? comps.data?.find((c) => c.id === id)?.title ?? id.slice(0, 8) : '全站'
 
-  const columns: ColumnsType<Notification> = [
-    { title: '标题', dataIndex: 'title', width: 180, ellipsis: true },
+  const renderTarget = (r: Notification) => {
+    if (r.recipient_name || r.recipient_email) {
+      return (
+        <Space size={4} wrap>
+          <span>
+            {r.recipient_name ?? '用户'}
+            {r.recipient_email ? ` (${r.recipient_email})` : ''}
+          </span>
+          {r.target_role === 'ALL' && <Tag>全员</Tag>}
+        </Space>
+      )
+    }
+    if (r.recipient_id) return `用户 ${r.recipient_id.slice(0, 8)}…`
+    if (r.target_role === 'ALL') return '全体用户'
+    return ROLE_LABEL[r.target_role ?? ''] ?? r.target_role ?? '—'
+  }
+
+  const openDetail = (item: Notification, from: 'mine' | 'all') => {
+    setDetail({ item, from })
+    if (from === 'mine' && item.status !== 'READ') {
+      setMarkingId(item.id)
+      markRead.mutate(item.id)
+    }
+  }
+
+  const sharedPrefixColumns = (from: 'mine' | 'all'): ColumnsType<Notification> => [
+    {
+      title: '标题',
+      dataIndex: 'title',
+      width: 220,
+      ellipsis: true,
+      render: (title: string, r) => (
+        <Button
+          type="link"
+          style={{ padding: 0, height: 'auto', fontWeight: r.status !== 'READ' ? 600 : 400 }}
+          onClick={() => openDetail(r, from)}
+        >
+          <Space size={6}>
+            {r.status !== 'READ' && from === 'mine' && <Badge status="processing" />}
+            <span>{title}</span>
+          </Space>
+        </Button>
+      ),
+    },
     { title: '正文', dataIndex: 'body', ellipsis: true },
     {
       title: '赛事',
       dataIndex: 'competition_id',
-      width: 160,
+      width: 170,
       ellipsis: true,
-      render: (v: string | null) => compTitle(v),
+      render: (v: string | null) =>
+        v ? <Link to={`/competitions/${v}`}>{compTitle(v)}</Link> : '全站',
     },
+  ]
+
+  const mineColumns: ColumnsType<Notification> = [
+    ...sharedPrefixColumns('mine'),
     {
-      title: '接收对象',
-      width: 130,
-      render: (_: unknown, r: Notification) =>
-        r.recipient_id ? `用户 ${r.recipient_id.slice(0, 8)}…` : ROLE_LABEL[r.target_role ?? ''] ?? r.target_role ?? '—',
+      title: '来源',
+      width: 110,
+      render: (_: unknown, r) =>
+        r.target_role === 'ALL'
+          ? '全员广播'
+          : r.recipient_id
+            ? '个人通知'
+            : `${ROLE_LABEL[r.target_role ?? ''] ?? r.target_role ?? ''}通知`,
     },
     {
       title: '状态',
       dataIndex: 'status',
-      width: 100,
+      width: 90,
       render: (v: string) => (
         <Tag color={v === 'READ' ? 'success' : v === 'FAILED' ? 'error' : 'processing'}>
           {NOTIFICATION_STATUS_LABEL[v] ?? v}
@@ -119,77 +225,247 @@ export default function NotificationsPage() {
     {
       title: '时间',
       dataIndex: 'created_at',
-      width: 160,
+      width: 165,
       render: (v: string) => new Date(v).toLocaleString('zh-CN'),
     },
     {
       title: '操作',
       key: 'actions',
-      width: 100,
-      render: (_: unknown, r: Notification) =>
-        r.status === 'READ' ? (
-          <Typography.Text type="secondary">—</Typography.Text>
-        ) : (
-          <Button
-            type="link"
-            size="small"
-            loading={markRead.isPending}
-            onClick={() => markRead.mutate(r.id)}
-          >
-            标记已读
+      width: 145,
+      render: (_: unknown, r) => (
+        <Space size={4}>
+          <Button type="link" size="small" onClick={() => openDetail(r, 'mine')}>
+            详情
           </Button>
-        ),
+          {r.status !== 'READ' && (
+            <Button
+              type="link"
+              size="small"
+              loading={markingId === r.id}
+              onClick={() => {
+                setMarkingId(r.id)
+                markRead.mutate(r.id, {
+                  onSuccess: () => message.success('已标记为已读'),
+                })
+              }}
+            >
+              标记已读
+            </Button>
+          )}
+        </Space>
+      ),
     },
   ]
 
+  const adminColumns: ColumnsType<Notification> = [
+    ...sharedPrefixColumns('all'),
+    {
+      title: '接收对象',
+      width: 210,
+      ellipsis: true,
+      render: (_: unknown, r) => renderTarget(r),
+    },
+    {
+      title: '状态',
+      dataIndex: 'status',
+      width: 90,
+      render: (v: string) => (
+        <Tag color={v === 'READ' ? 'success' : v === 'FAILED' ? 'error' : 'processing'}>
+          {NOTIFICATION_STATUS_LABEL[v] ?? v}
+        </Tag>
+      ),
+    },
+    {
+      title: '时间',
+      dataIndex: 'created_at',
+      width: 165,
+      render: (v: string) => new Date(v).toLocaleString('zh-CN'),
+    },
+    {
+      title: '操作',
+      key: 'actions',
+      width: 120,
+      render: (_: unknown, r) => (
+        <Space size={4}>
+          <Button type="link" size="small" onClick={() => openDetail(r, 'all')}>
+            详情
+          </Button>
+          <Popconfirm
+            title="确认删除这条通知？"
+            okText="删除"
+            cancelText="取消"
+            onConfirm={() => {
+              setDeletingId(r.id)
+              deleteNote.mutate(r.id)
+            }}
+          >
+            <Button type="link" size="small" danger loading={deletingId === r.id}>
+              删除
+            </Button>
+          </Popconfirm>
+        </Space>
+      ),
+    },
+  ]
+
+  const filterBar = (
+    <Space wrap style={{ marginBottom: 12 }}>
+      <Radio.Group size="small" value={unreadOnly} onChange={(e) => setUnreadOnly(e.target.value)}>
+        <Radio.Button value={false}>全部</Radio.Button>
+        <Radio.Button value={true}>仅未读</Radio.Button>
+      </Radio.Group>
+      <Select
+        allowClear
+        size="small"
+        style={{ width: 220 }}
+        placeholder="按赛事筛选"
+        value={filterCid}
+        onChange={setFilterCid}
+        options={(comps.data ?? []).map((c) => ({ value: c.id, label: c.title }))}
+      />
+      {scope === 'all' && isAdmin && (
+        <Select
+          allowClear
+          size="small"
+          style={{ width: 150 }}
+          placeholder="按接收角色筛选"
+          value={filterRole}
+          onChange={setFilterRole}
+          options={ADMIN_ROLE_FILTER_OPTIONS}
+        />
+      )}
+    </Space>
+  )
+
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <div>
-        <Typography.Title level={4} style={{ marginBottom: 4 }}>
-          通知中心
-        </Typography.Title>
-        <Typography.Text type="secondary">
-          站内通知支持按角色广播或指定用户；未读通知会在左侧菜单显示角标。
-        </Typography.Text>
-      </div>
-
-      {isAdmin && (
-        <Card title="发送通知" size="small">
-          <Form<SendForm>
-            form={form}
-            layout="vertical"
-            initialValues={{ targetType: 'role' }}
-            onFinish={(v) => send.mutate(v)}
+      <Space style={{ width: '100%', justifyContent: 'space-between' }} wrap>
+        <div>
+          <Typography.Title level={4} style={{ marginBottom: 4 }}>
+            通知中心
+          </Typography.Title>
+          <Typography.Text type="secondary">
+            支持赛事公告、报名审核、评审任务、成绩发布自动通知及站内广播；点击通知可阅读正文并跳转对应赛事。
+          </Typography.Text>
+        </div>
+        <Space>
+          <Button
+            disabled={unreadTotal === 0}
+            loading={markAllRead.isPending}
+            onClick={() => markAllRead.mutate()}
           >
-            <Form.Item
-              name="title"
-              label="标题"
-              rules={[{ required: true, message: '请输入标题' }]}
-            >
-              <Input maxLength={200} placeholder="通知标题" />
-            </Form.Item>
-            <Form.Item name="body" label="正文">
-              <Input.TextArea rows={3} placeholder="通知正文（可选）" />
-            </Form.Item>
-            <Form.Item name="competition_id" label="关联赛事（可选）">
-              <Select
-                allowClear
-                placeholder="全站通知"
-                options={(comps.data ?? []).map((c) => ({ value: c.id, label: c.title }))}
-              />
-            </Form.Item>
-            <Form.Item name="targetType" label="接收方式">
-              <Radio.Group>
-                <Radio value="role">按角色广播</Radio>
-                <Radio value="user">指定用户</Radio>
-              </Radio.Group>
-            </Form.Item>
-            <Form.Item
-              noStyle
-              shouldUpdate={(prev, cur) => prev.targetType !== cur.targetType}
-            >
-              {({ getFieldValue }) =>
-                getFieldValue('targetType') === 'role' ? (
+            全部标为已读
+          </Button>
+          {isAdmin && (
+            <Button type="primary" onClick={() => setSendOpen(true)}>
+              发送通知
+            </Button>
+          )}
+        </Space>
+      </Space>
+
+      <Card size="small">
+        <Tabs
+          activeKey={scope}
+          onChange={(k) => setScope(k as 'mine' | 'all')}
+          items={[
+            {
+              key: 'mine',
+              label: (
+                <Space size={6}>
+                  <span>我的收件箱</span>
+                  {unreadTotal > 0 && <Badge count={unreadTotal} size="small" />}
+                </Space>
+              ),
+              children: (
+                <>
+                  {filterBar}
+                  <Table
+                    rowKey="id"
+                    size="small"
+                    loading={mine.isLoading}
+                    columns={mineColumns}
+                    dataSource={mineRows}
+                    pagination={{ pageSize: 20, showSizeChanger: false }}
+                    locale={{ emptyText: <Empty description="暂无收到的通知" /> }}
+                  />
+                </>
+              ),
+            },
+            ...(isAdmin
+              ? [
+                  {
+                    key: 'all',
+                    label: '全部发送记录',
+                    children: (
+                      <>
+                        {filterBar}
+                        <Table
+                          rowKey="id"
+                          size="small"
+                          loading={all.isLoading}
+                          columns={adminColumns}
+                          dataSource={allRows}
+                          pagination={{ pageSize: 20, showSizeChanger: false }}
+                          locale={{ emptyText: <Empty description="暂无通知发送记录" /> }}
+                        />
+                      </>
+                    ),
+                  },
+                ]
+              : []),
+          ]}
+        />
+      </Card>
+
+      <Modal
+        title="发送站内通知"
+        open={sendOpen}
+        onCancel={() => setSendOpen(false)}
+        onOk={() => form.submit()}
+        confirmLoading={send.isPending}
+        okText="发送"
+        destroyOnClose
+      >
+        <Form<SendForm>
+          form={form}
+          layout="vertical"
+          initialValues={{ targetType: 'all' }}
+          onFinish={(v) => send.mutate(v)}
+        >
+          <Form.Item
+            name="title"
+            label="标题"
+            rules={[
+              { required: true, message: '请输入标题' },
+              { min: 2, message: '标题至少 2 个字' },
+            ]}
+          >
+            <Input maxLength={200} placeholder="通知标题" />
+          </Form.Item>
+          <Form.Item name="body" label="正文">
+            <Input.TextArea rows={4} placeholder="通知正文（可选，支持多行展示）" />
+          </Form.Item>
+          <Form.Item name="competition_id" label="关联赛事（可选）">
+            <Select
+              allowClear
+              placeholder="全站通知（不绑定赛事）"
+              options={(comps.data ?? []).map((c) => ({ value: c.id, label: c.title }))}
+            />
+          </Form.Item>
+          <Form.Item name="targetType" label="接收方式">
+            <Radio.Group>
+              <Radio value="all">全员广播</Radio>
+              <Radio value="role">按角色广播</Radio>
+              <Radio value="user">指定用户</Radio>
+            </Radio.Group>
+          </Form.Item>
+          <Form.Item noStyle shouldUpdate={(prev, cur) => prev.targetType !== cur.targetType}>
+            {({ getFieldValue }) => {
+              const mode = getFieldValue('targetType')
+              if (mode === 'all') return null
+              if (mode === 'role') {
+                return (
                   <Form.Item
                     name="target_role"
                     label="目标角色"
@@ -197,58 +473,90 @@ export default function NotificationsPage() {
                   >
                     <Select placeholder="选择角色" options={ROLE_OPTIONS} />
                   </Form.Item>
-                ) : (
-                  <Form.Item
-                    name="recipient_id"
-                    label="目标用户 ID"
-                    rules={[{ required: true, message: '请输入用户 ID' }]}
-                  >
-                    <Input placeholder="填写接收用户的 ID" />
-                  </Form.Item>
                 )
               }
-            </Form.Item>
-            <Form.Item>
-              <Button type="primary" htmlType="submit" loading={send.isPending}>
-                发送通知
-              </Button>
-            </Form.Item>
-          </Form>
-        </Card>
-      )}
+              return (
+                <Form.Item
+                  name="recipient_id"
+                  label="接收用户"
+                  rules={[{ required: true, message: '请选择接收用户' }]}
+                >
+                  <Select
+                    showSearch
+                    loading={recipients.isLoading}
+                    placeholder="按姓名或邮箱搜索用户"
+                    optionFilterProp="label"
+                    options={(recipients.data ?? []).map((u) => ({
+                      value: u.id,
+                      label: `${u.name}（${u.email} · ${ROLE_LABEL[u.role] ?? u.role}）`,
+                    }))}
+                  />
+                </Form.Item>
+              )
+            }}
+          </Form.Item>
+        </Form>
+      </Modal>
 
-      <Card
-        size="small"
-        title={isAdmin ? '通知列表' : '我的通知'}
-        extra={
-          <Space>
-            <Radio.Group
-              size="small"
-              value={unreadOnly}
-              onChange={(e) => setUnreadOnly(e.target.value)}
-            >
-              <Radio.Button value={false}>全部</Radio.Button>
-              <Radio.Button value={true}>仅未读</Radio.Button>
-            </Radio.Group>
-            {isAdmin && (
-              <Radio.Group size="small" value={scope} onChange={(e) => setScope(e.target.value)}>
-                <Radio.Button value="mine">我的</Radio.Button>
-                <Radio.Button value="all">全部（管理）</Radio.Button>
-              </Radio.Group>
-            )}
-          </Space>
+      <Modal
+        title={detail?.item.title ?? '通知详情'}
+        open={!!detail}
+        onCancel={() => setDetail(null)}
+        footer={
+          detail && (
+            <Space>
+              {detail.from === 'mine' && detail.item.status !== 'READ' && (
+                <Button
+                  loading={markingId === detail.item.id}
+                  onClick={() => {
+                    setMarkingId(detail.item.id)
+                    markRead.mutate(detail.item.id)
+                  }}
+                >
+                  标记已读
+                </Button>
+              )}
+              <Button type="primary" onClick={() => setDetail(null)}>
+                关闭
+              </Button>
+            </Space>
+          )
         }
+        width={620}
       >
-        <Table
-          rowKey="id"
-          size="small"
-          loading={scope === 'mine' ? mine.isLoading : all.isLoading}
-          columns={columns}
-          dataSource={rows}
-          pagination={{ pageSize: 20, showSizeChanger: false }}
-          locale={{ emptyText: <Empty description="暂无通知" /> }}
-        />
-      </Card>
+        {detail && (
+          <Space direction="vertical" size={14} style={{ width: '100%' }}>
+            <Descriptions size="small" column={2} bordered>
+              <Descriptions.Item label="状态">
+                <Tag color={detail.item.status === 'READ' ? 'success' : 'processing'}>
+                  {NOTIFICATION_STATUS_LABEL[detail.item.status] ?? detail.item.status}
+                </Tag>
+              </Descriptions.Item>
+              <Descriptions.Item label="发送时间">
+                {new Date(detail.item.created_at).toLocaleString('zh-CN')}
+              </Descriptions.Item>
+              <Descriptions.Item label="接收对象">{renderTarget(detail.item)}</Descriptions.Item>
+              <Descriptions.Item label="关联赛事">
+                {detail.item.competition_id ? (
+                  <Link
+                    to={`/competitions/${detail.item.competition_id}`}
+                    onClick={() => setDetail(null)}
+                  >
+                    {compTitle(detail.item.competition_id)}
+                  </Link>
+                ) : (
+                  '全站通知'
+                )}
+              </Descriptions.Item>
+            </Descriptions>
+            <Card size="small" type="inner" title="通知正文">
+              <Typography.Paragraph style={{ marginBottom: 0, whiteSpace: 'pre-wrap' }}>
+                {detail.item.body || '（无正文内容）'}
+              </Typography.Paragraph>
+            </Card>
+          </Space>
+        )}
+      </Modal>
     </Space>
   )
 }

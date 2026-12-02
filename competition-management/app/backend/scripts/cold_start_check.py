@@ -10,8 +10,17 @@
 import asyncio
 import os
 import sys
+import tempfile
+from pathlib import Path
 
 sys.path.insert(0, ".")
+
+_temp_dir: tempfile.TemporaryDirectory[str] | None = None
+if "DATABASE_URL" not in os.environ:
+    _temp_dir = tempfile.TemporaryDirectory(prefix="mmcm-coldstart-")
+    _root = Path(_temp_dir.name)
+    os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{(_root / 'cold.db').as_posix()}"
+    os.environ.setdefault("STORAGE_LOCAL_ROOT", str(_root / "uploads"))
 
 _db = os.environ["DATABASE_URL"]
 print(f"[0] DATABASE_URL = {_db}")
@@ -39,8 +48,6 @@ async def main() -> int:
 
     # 走 lifespan（建表 + 种子）
     async with app.router.lifespan_context(app):
-        from select import select as _sel  # noqa: F401
-
         from sqlalchemy import select
 
         from app.models import Competition, User
@@ -84,4 +91,12 @@ async def main() -> int:
     return 0 if ok else 1
 
 
-sys.exit(asyncio.run(main()))
+try:
+    _rc = asyncio.run(main())
+finally:
+    if _temp_dir is not None:
+        try:
+            _temp_dir.cleanup()
+        except OSError:
+            pass
+sys.exit(_rc)

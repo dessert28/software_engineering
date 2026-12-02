@@ -10,11 +10,14 @@ from __future__ import annotations
 
 import json
 import uuid
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.core.constants import (
     RUBRIC_ITEMS,
@@ -50,11 +53,13 @@ from app.schemas import (
     UserOut,
 )
 from app.services import audit
+from app.services.notify import notify_users
 from app.services.rules import (
     compute_total,
     mark_overdue,
     parse_rubric,
 )
+from app.services.storage import get_storage
 
 router = APIRouter(tags=["评审"])
 
@@ -190,6 +195,18 @@ async def create_review_task(
         actor=admin,
         after={"submission_id": payload.submission_id, "reviewer_id": payload.reviewer_id},
     )
+    due_tip = (
+        f"请于 {payload.due_at.strftime('%Y-%m-%d %H:%M')} 前完成打分。"
+        if payload.due_at
+        else "请及时前往「评审任务」页面阅卷打分。"
+    )
+    await notify_users(
+        session,
+        recipient_ids=[payload.reviewer_id],
+        competition_id=payload.competition_id,
+        title=f"新评审任务：{comp.title}",
+        body=f"系统已为您分配匿名评审任务（作品编号 {task.material_ref}）。{due_tip}",
+    )
     return ReviewTaskOut.model_validate(task)
 
 
@@ -208,6 +225,16 @@ async def my_tasks(
     mark_overdue(rows)
     await session.flush()
     return [ReviewTaskOut.model_validate(t) for t in rows]
+
+
+def _anonymous_filename(
+    task: ReviewTask, version: SubmissionVersion | None, blob: BlobObject | None
+) -> str | None:
+    """生成匿名文件名，剥离原始文件名以防队伍/学校信息泄漏。"""
+    if version is None or blob is None:
+        return None
+    ext = Path(blob.original_name).suffix.lower() if blob.original_name else ""
+    return f"{task.material_ref}_v{version.version_no}{ext}"
 
 
 @router.get(
@@ -241,16 +268,55 @@ async def read_material(
 
     rubric = parse_rubric(comp.rule_profile, RUBRIC_ITEMS)
 
-    # 只返回匿名化字段：无队伍名、学校、成员、指导教师
+    # 只返回匿名化字段：无队伍名、学校、成员、指导教师、原始文件名
     return AnonymousMaterial(
         task_id=task.id,
         competition_title=comp.title,
         problem_code=f"作品编号 {task.material_ref}",
         version_no=version.version_no if version else 0,
-        file_name=blob.original_name if blob else None,
+        file_name=_anonymous_filename(task, version, blob),
         file_size=blob.size_bytes if blob else None,
         note=version.note if version else None,
         rubric=rubric,
+    )
+
+
+@router.get(
+    "/review-tasks/{task_id}/material/download",
+    summary="下载匿名评审材料（FR-014）",
+)
+async def download_material(
+    task_id: str,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(_judge),
+) -> FileResponse:
+    task = await session.get(ReviewTask, task_id)
+    if task is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "任务不存在")
+    if task.reviewer_id != user.id and user.role != Role.ADMIN.value:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "不是你的评审任务")
+
+    sub = await session.get(Submission, task.submission_id)
+    if sub is None or not sub.current_version_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "当前提交暂无可下载文件")
+
+    version = await session.get(SubmissionVersion, sub.current_version_id)
+    if version is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "提交版本不存在")
+
+    blob = await session.get(BlobObject, version.blob_id)
+    if blob is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "文件对象不存在")
+
+    file_path = get_storage().path_of(blob.storage_key)
+    if not file_path.is_file():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "文件不存在于存储中")
+
+    anon_name = _anonymous_filename(task, version, blob) or f"{task.material_ref}.bin"
+    return FileResponse(
+        path=file_path,
+        filename=anon_name,
+        media_type=blob.mime_type or "application/octet-stream",
     )
 
 
@@ -267,8 +333,10 @@ async def submit_score(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "任务不存在")
     if task.reviewer_id != user.id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "不是你的评审任务")
-    if task.status in (ReviewTaskStatus.SUBMITTED.value,):
+    if task.status == ReviewTaskStatus.SUBMITTED.value:
         raise HTTPException(status.HTTP_409_CONFLICT, "该任务已评分，不能重复提交")
+    if task.status == ReviewTaskStatus.REPLACED.value:
+        raise HTTPException(status.HTTP_409_CONFLICT, "该任务已被替换，无法提交评分")
 
     comp = await session.get(Competition, task.competition_id)
     assert comp is not None
@@ -356,6 +424,7 @@ async def list_tasks(
         await session.execute(
             select(ReviewTask)
             .where(ReviewTask.competition_id == competition_id)
+            .options(selectinload(ReviewTask.reviewer))
             .order_by(ReviewTask.created_at)
         )
     ).scalars().all()

@@ -32,6 +32,61 @@ export interface Competition {
   rule_profile_id: string | null
 }
 
+export interface CompetitionPayload {
+  title: string
+  edition?: string | null
+  organizer?: string | null
+  description?: string | null
+  min_team_size?: number
+  max_team_size?: number
+  registration_opens_at?: string | null
+  registration_closes_at?: string | null
+  submission_opens_at?: string | null
+  submission_closes_at?: string | null
+  review_closes_at?: string | null
+  result_publishes_at?: string | null
+}
+
+export interface ProblemAttachment {
+  id: string
+  problem_id: string
+  display_name: string
+  file_size: number
+  mime_type: string | null
+  created_at: string
+}
+
+export interface ProblemSet {
+  id: string
+  competition_id: string
+  code: string
+  title: string
+  statement: string
+  is_published: boolean
+  attachments: ProblemAttachment[]
+}
+
+export interface Announcement {
+  id: string
+  competition_id: string
+  title: string
+  body: string
+  visible_to: string
+  is_withdrawn: boolean
+  created_at: string
+}
+
+export interface AdminSubmissionItem {
+  id: string
+  enrollment_id: string
+  team_id: string
+  team_name: string
+  team_school: string | null
+  status: string
+  version_count: number
+  submitted_at: string | null
+}
+
 export interface TeamMemberRow {
   id: string
   user_id: string
@@ -55,6 +110,8 @@ export interface Enrollment {
   team_id: string
   status: string
   review_comment: string | null
+  team_name?: string | null
+  team_school?: string | null
 }
 
 export interface Submission {
@@ -72,6 +129,8 @@ export interface SubmissionVersion {
   blob_id: string
   note: string | null
   created_at: string
+  file_name?: string | null
+  file_size?: number | null
 }
 
 export interface ReviewTask {
@@ -82,6 +141,8 @@ export interface ReviewTask {
   status: string
   material_ref: string
   due_at: string | null
+  reviewer_name?: string | null
+  reviewer_email?: string | null
 }
 
 export interface AnonymousMaterial {
@@ -135,6 +196,8 @@ export interface Notification {
   competition_id: string | null
   recipient_id: string | null
   target_role: string | null
+  recipient_name?: string | null
+  recipient_email?: string | null
   title: string
   body: string
   status: string
@@ -142,6 +205,13 @@ export interface Notification {
   read_by: string | null
   read_at: string | null
   created_at: string
+}
+export interface RecipientOption {
+  id: string
+  name: string
+  email: string
+  role: string
+  school: string | null
 }
 export interface UnreadCount {
   count: number
@@ -357,6 +427,8 @@ export interface RiskFlag {
 export interface AIReviewOut {
   id: string
   version_id: string
+  submission_id?: string | null
+  team_name?: string | null
   suggested_score: number | null
   confidence: number | null
   evaluation_level: 'L1' | 'L2'
@@ -456,6 +528,36 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (await resp.json()) as T
 }
 
+async function downloadBlob(
+  url: string,
+  fallbackName: string,
+): Promise<{ blob: Blob; fileName: string }> {
+  const headers = new Headers()
+  const token = tokenStore.get()
+  if (token) headers.set('Authorization', `Bearer ${token}`)
+  const resp = await fetch(url, { headers })
+  if (resp.status === 401) {
+    tokenStore.clear()
+    if (!location.pathname.startsWith('/login')) location.assign('/login')
+  }
+  if (!resp.ok) {
+    let detail = `下载失败（${resp.status}）`
+    try {
+      const body = await resp.json()
+      if (typeof body.detail === 'string') detail = body.detail
+    } catch {
+      /* 保持默认文案 */
+    }
+    throw new ApiError(detail, resp.status)
+  }
+  const disposition = resp.headers.get('content-disposition') ?? ''
+  const utf8Match = disposition.match(/filename\*=UTF-8''([^;]+)/i)
+  const plainMatch = disposition.match(/filename="?([^";]+)"?/i)
+  const rawName = utf8Match?.[1] ?? plainMatch?.[1]
+  const fileName = rawName ? decodeURIComponent(rawName) : fallbackName
+  return { blob: await resp.blob(), fileName }
+}
+
 export const api = {
   login: (email: string, password: string) =>
     request<{ access_token: string; user: User }>('/auth/login', {
@@ -479,6 +581,12 @@ export const api = {
 
   competitions: () => request<Competition[]>('/competitions'),
   competition: (id: string) => request<Competition>(`/competitions/${id}`),
+  createCompetition: (body: CompetitionPayload) =>
+    request<Competition>('/competitions', { method: 'POST', body: JSON.stringify(body) }),
+  updateCompetition: (id: string, body: Partial<CompetitionPayload>) =>
+    request<Competition>(`/competitions/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  deleteCompetition: (id: string) =>
+    request<void>(`/competitions/${id}`, { method: 'DELETE' }),
   lifecycle: () =>
     request<{ states: string[]; transitions: Record<string, string[]> }>('/meta/lifecycle'),
 
@@ -488,9 +596,53 @@ export const api = {
       { method: 'POST', body: JSON.stringify({ target, reason }) },
     ),
 
-  announcements: (cid: string) =>
-    request<{ id: string; title: string; content: string; created_at: string }[]>(
-      `/competitions/${cid}/announcements`,
+  announcements: (cid: string) => request<Announcement[]>(`/competitions/${cid}/announcements`),
+  createAnnouncement: (cid: string, body: { title: string; body: string; visible_to?: string }) =>
+    request<Announcement>(`/competitions/${cid}/announcements`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  withdrawAnnouncement: (cid: string, aid: string) =>
+    request<Announcement>(`/competitions/${cid}/announcements/${aid}/withdraw`, {
+      method: 'POST',
+    }),
+
+  problems: (cid: string) => request<ProblemSet[]>(`/competitions/${cid}/problems`),
+  createProblem: (
+    cid: string,
+    body: { code: string; title: string; statement?: string; is_published?: boolean },
+  ) =>
+    request<ProblemSet>(`/competitions/${cid}/problems`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  updateProblem: (
+    cid: string,
+    pid: string,
+    body: { title?: string; statement?: string; is_published?: boolean },
+  ) =>
+    request<ProblemSet>(`/competitions/${cid}/problems/${pid}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  deleteProblem: (cid: string, pid: string) =>
+    request<void>(`/competitions/${cid}/problems/${pid}`, { method: 'DELETE' }),
+  uploadProblemAttachment: (cid: string, pid: string, file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<ProblemAttachment>(`/competitions/${cid}/problems/${pid}/attachments`, {
+      method: 'POST',
+      body: fd,
+    })
+  },
+  deleteProblemAttachment: (cid: string, pid: string, aid: string) =>
+    request<void>(`/competitions/${cid}/problems/${pid}/attachments/${aid}`, {
+      method: 'DELETE',
+    }),
+  downloadProblemAttachment: (cid: string, pid: string, aid: string) =>
+    downloadBlob(
+      `/api/competitions/${cid}/problems/${pid}/attachments/${aid}/download`,
+      `${aid.slice(0, 8)}.bin`,
     ),
 
   myTeams: () => request<Team[]>('/teams'),
@@ -527,11 +679,41 @@ export const api = {
       body: fd,
     })
   },
+  downloadSubmissionVersion: (submissionId: string, versionId: string) =>
+    downloadBlob(
+      `/api/submissions/${submissionId}/versions/${versionId}/download`,
+      `${versionId.slice(0, 8)}.bin`,
+    ),
   submitSubmission: (id: string) =>
     request<Submission>(`/submissions/${id}/submit`, { method: 'POST' }),
+  withdrawSubmission: (id: string) =>
+    request<Submission>(`/submissions/${id}/withdraw`, { method: 'POST' }),
+  competitionSubmissions: (cid: string) =>
+    request<AdminSubmissionItem[]>(`/competitions/${cid}/submissions`),
+
+  judges: () => request<User[]>('/judges'),
+  createJudge: (body: {
+    email: string
+    name: string
+    password: string
+    school?: string
+    expertise?: string
+  }) => request<User>('/judges', { method: 'POST', body: JSON.stringify(body) }),
+  setJudgeAvailability: (id: string, can_review: boolean) =>
+    request<User>(`/judges/${id}/availability?can_review=${can_review}`, { method: 'PATCH' }),
+  competitionReviewTasks: (cid: string) =>
+    request<ReviewTask[]>(`/competitions/${cid}/review-tasks`),
+  createReviewTask: (body: {
+    competition_id: string
+    submission_id: string
+    reviewer_id: string
+    due_at?: string
+  }) => request<ReviewTask>('/review-tasks', { method: 'POST', body: JSON.stringify(body) }),
 
   myTasks: () => request<ReviewTask[]>('/review-tasks/mine'),
   material: (taskId: string) => request<AnonymousMaterial>(`/review-tasks/${taskId}/material`),
+  downloadMaterial: (taskId: string) =>
+    downloadBlob(`/api/review-tasks/${taskId}/material/download`, `${taskId.slice(0, 8)}.bin`),
   score: (taskId: string, dimension: Record<string, number>, comment: string) =>
     request<{ id: string; total_score: number }>(`/review-tasks/${taskId}/score`, {
       method: 'POST',
@@ -557,12 +739,18 @@ export const api = {
   unreadCount: () => request<UnreadCount>('/notifications/mine/unread-count'),
   markNotificationRead: (id: string) =>
     request<Notification>(`/notifications/${id}/read`, { method: 'POST' }),
+  markAllNotificationsRead: () =>
+    request<{ updated: number }>('/notifications/mine/read-all', { method: 'POST' }),
+  notificationRecipients: () => request<RecipientOption[]>('/notifications/recipients'),
   sendNotification: (body: NotificationCreate) =>
     request<Notification[]>('/notifications', { method: 'POST', body: JSON.stringify(body) }),
-  allNotifications: (params: { competition_id?: string; role?: string } = {}) => {
+  deleteNotification: (id: string) =>
+    request<void>(`/notifications/${id}`, { method: 'DELETE' }),
+  allNotifications: (params: { competition_id?: string; role?: string; unread_only?: boolean } = {}) => {
     const q = new URLSearchParams()
     if (params.competition_id) q.set('competition_id', params.competition_id)
     if (params.role) q.set('role', params.role)
+    if (params.unread_only) q.set('unread_only', 'true')
     const s = q.toString()
     return request<Notification[]>(`/notifications${s ? `?${s}` : ''}`)
   },

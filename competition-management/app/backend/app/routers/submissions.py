@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -36,7 +38,8 @@ async def _load_submission(session: AsyncSession, submission_id: str) -> Submiss
     stmt = (
         select(Submission)
         .where(Submission.id == submission_id)
-        .options(selectinload(Submission.versions))
+        .options(selectinload(Submission.versions).selectinload(SubmissionVersion.blob))
+        .execution_options(populate_existing=True)
     )
     sub = (await session.execute(stmt)).scalar_one_or_none()
     if sub is None:
@@ -70,14 +73,6 @@ async def create_submission(
     enr = await session.get(Enrollment, enrollment_id)
     if enr is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "报名记录不存在")
-    if enr.status != "APPROVED" and user.role != Role.ADMIN.value:
-        raise HTTPException(status.HTTP_409_CONFLICT, "报名尚未通过资格审核")
-
-    exists = (
-        await session.execute(select(Submission).where(Submission.enrollment_id == enrollment_id))
-    ).scalar_one_or_none()
-    if exists:
-        return SubmissionOut.model_validate(await _load_submission(session, exists.id))
 
     same_team = (
         await session.execute(
@@ -86,6 +81,15 @@ async def create_submission(
     ).scalar_one_or_none()
     if same_team is None and user.role != Role.ADMIN.value:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "你不是该队伍成员")
+
+    if enr.status != "APPROVED" and user.role != Role.ADMIN.value:
+        raise HTTPException(status.HTTP_409_CONFLICT, "报名尚未通过资格审核")
+
+    exists = (
+        await session.execute(select(Submission).where(Submission.enrollment_id == enrollment_id))
+    ).scalar_one_or_none()
+    if exists:
+        return SubmissionOut.model_validate(await _load_submission(session, exists.id))
 
     sub = Submission(enrollment_id=enrollment_id, status=SubmissionStatus.DRAFT.value)
     session.add(sub)
@@ -110,7 +114,7 @@ async def get_submission(
 async def upload_version(
     submission_id: str,
     file: UploadFile = File(...),
-    note: str | None = None,
+    note: str | None = Form(default=None),
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> VersionOut:
@@ -138,8 +142,11 @@ async def upload_version(
     # 流式落盘：边写边算 md5，内存占用恒定为 1MB，超限立即中断并清理半成品。
     await file.seek(0)
     try:
-        md5, size = storage.put_fileobj(
-            storage_key, file.file, max_bytes=settings.max_upload_bytes
+        md5, size = await asyncio.to_thread(
+            storage.put_fileobj,
+            storage_key,
+            file.file,
+            max_bytes=settings.max_upload_bytes,
         )
     except ValueError as exc:
         raise HTTPException(
@@ -190,6 +197,7 @@ async def upload_version(
     )
     session.add(version)
     await session.flush()
+    await session.refresh(version, ["blob"])
 
     sub.current_version_id = version.id
 
@@ -202,6 +210,59 @@ async def upload_version(
         after={"submission_id": submission_id, "version_no": next_no, "md5": md5, "size": size},
     )
     return VersionOut.model_validate(version)
+
+
+@router.get(
+    "/{submission_id}/versions/{version_id}/download",
+    summary="下载作品版本文件",
+)
+async def download_version(
+    submission_id: str,
+    version_id: str,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> FileResponse:
+    sub = await session.get(Submission, submission_id)
+    if sub is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "提交记录不存在")
+
+    enr = await session.get(Enrollment, sub.enrollment_id)
+    assert enr is not None
+    if user.role != Role.ADMIN.value:
+        member = (
+            await session.execute(
+                select(TeamMember).where(
+                    TeamMember.team_id == enr.team_id, TeamMember.user_id == user.id
+                )
+            )
+        ).scalar_one_or_none()
+        if member is None:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "只有队伍成员或管理员可以下载该作品")
+
+    version = (
+        await session.execute(
+            select(SubmissionVersion).where(
+                SubmissionVersion.id == version_id,
+                SubmissionVersion.submission_id == submission_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if version is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "提交版本不存在")
+
+    blob = await session.get(BlobObject, version.blob_id)
+    if blob is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "文件对象不存在")
+
+    file_path = get_storage().path_of(blob.storage_key)
+    if not file_path.is_file():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "文件不存在于存储中")
+
+    return FileResponse(
+        path=file_path,
+        filename=blob.original_name or f"submission_v{version.version_no}.bin",
+        media_type=blob.mime_type or "application/octet-stream",
+    )
 
 
 # ───────────────────── 提交 / 撤回 ─────────────────────

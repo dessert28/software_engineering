@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import atexit
 import os
+import shutil
 import sys
 import tempfile
 from collections.abc import AsyncIterator
@@ -18,6 +20,7 @@ sys.path.insert(0, str(BACKEND_ROOT))
 
 # 环境变量必须在 import app.* 之前设好
 _TMP = tempfile.mkdtemp(prefix="mmcm-test-")
+atexit.register(shutil.rmtree, _TMP, True)
 os.environ["DATABASE_URL"] = f"sqlite+aiosqlite:///{Path(_TMP) / 'test.db'}"
 os.environ["STORAGE_LOCAL_ROOT"] = str(Path(_TMP) / "uploads")
 os.environ["SECRET_KEY"] = "test-secret-key-for-pytest-only"

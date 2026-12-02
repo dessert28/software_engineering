@@ -1,16 +1,48 @@
 import { useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { App, Alert, Button, Card, Empty, Form, Input, List, Modal, Select, Space, Tag, Typography } from 'antd'
+import {
+  App,
+  Alert,
+  Button,
+  Card,
+  Empty,
+  Form,
+  Input,
+  List,
+  Modal,
+  Select,
+  Space,
+  Tag,
+  Typography,
+} from 'antd'
 
-import { api, type Submission, type Team } from '../api/client'
-import { ENROLLMENT_LABEL, SUBMISSION_LABEL, formatBytes, stateLabel } from '../lib/labels'
+import { api, type Competition, type Submission, type Team } from '../api/client'
+import SubmissionModal from '../components/SubmissionModal'
+import { ENROLLMENT_LABEL, stateColor, stateLabel } from '../lib/labels'
+
+function enrollmentLabel(status: string): string {
+  if (status === 'NEEDS_INFO') return '待补充材料'
+  return ENROLLMENT_LABEL[status] ?? status
+}
 
 export default function MyTeamPage() {
   const { message } = App.useApp()
   const qc = useQueryClient()
   const [createOpen, setCreateOpen] = useState(false)
   const [createForm] = Form.useForm<{ competition_id: string; name: string; school?: string }>()
-  const [uploadFor, setUploadFor] = useState<Submission | null>(null)
+  const [uploadCtx, setUploadCtx] = useState<{
+    submission: Submission
+    competitionState?: string
+    submissionClosesAt?: string | null
+  } | null>(null)
+  const [memberModalTeam, setMemberModalTeam] = useState<Team | null>(null)
+  const [memberForm] = Form.useForm<{
+    role_in_team: 'MEMBER' | 'ADVISOR'
+    email: string
+    name?: string
+    contact?: string
+  }>()
 
   const comps = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
   const teams = useQuery({ queryKey: ['my-teams'], queryFn: api.myTeams })
@@ -23,7 +55,37 @@ export default function MyTeamPage() {
       message.success('队伍已创建，你已成为队长')
       setCreateOpen(false)
       createForm.resetFields()
-      qc.invalidateQueries({ queryKey: ['my-teams'] })
+      void qc.invalidateQueries({ queryKey: ['my-teams'] })
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+
+  const addMember = useMutation({
+    mutationFn: ({
+      teamId,
+      values,
+    }: {
+      teamId: string
+      values: { role_in_team: 'MEMBER' | 'ADVISOR'; email: string; name?: string; contact?: string }
+    }) => {
+      const payload: {
+        role_in_team: string
+        email: string
+        name?: string
+        contact?: string
+      } = {
+        role_in_team: values.role_in_team,
+        email: values.email.trim(),
+        ...(values.name?.trim() ? { name: values.name.trim() } : {}),
+        ...(values.contact?.trim() ? { contact: values.contact.trim() } : {}),
+      }
+      return api.addMember(teamId, payload)
+    },
+    onSuccess: () => {
+      message.success('成员已添加到队伍')
+      setMemberModalTeam(null)
+      memberForm.resetFields()
+      void qc.invalidateQueries({ queryKey: ['my-teams'] })
     },
     onError: (e: Error) => message.error(e.message),
   })
@@ -32,16 +94,21 @@ export default function MyTeamPage() {
     mutationFn: ({ cid, tid }: { cid: string; tid: string }) => api.enroll(cid, tid),
     onSuccess: () => {
       message.success('报名已提交，等待审核')
-      qc.invalidateQueries({ queryKey: ['enrollments'] })
+      void qc.invalidateQueries({ queryKey: ['enrollments'] })
     },
     onError: (e: Error) => message.error(e.message),
   })
 
   const createSubmission = useMutation({
-    mutationFn: (enrollmentId: string) => api.createSubmission(enrollmentId),
-    onSuccess: () => {
-      message.success('已开启提交')
-      qc.invalidateQueries({ queryKey: ['enrollments'] })
+    mutationFn: ({ enrollmentId }: { enrollmentId: string; comp?: Competition }) =>
+      api.createSubmission(enrollmentId),
+    onSuccess: (sub, vars) => {
+      setUploadCtx({
+        submission: sub,
+        competitionState: vars.comp?.state,
+        submissionClosesAt: vars.comp?.submission_closes_at,
+      })
+      void qc.invalidateQueries({ queryKey: ['enrollments'] })
     },
     onError: (e: Error) => message.error(e.message),
   })
@@ -70,12 +137,37 @@ export default function MyTeamPage() {
       {(teams.data ?? []).map((t: Team) => {
         const comp = compMap.get(t.competition_id)
         const enrollment = enrollMap.get(t.id)
+        const canUpload =
+          comp?.state === 'RUNNING' || comp?.state === 'SUBMISSION_OPEN'
+
         return (
-          <Card key={t.id} title={t.name} extra={comp && <Tag>{stateLabel(comp.state)}</Tag>}>
+          <Card
+            key={t.id}
+            title={t.name}
+            extra={
+              <Space>
+                {comp && <Tag color={stateColor(comp.state)}>{stateLabel(comp.state)}</Tag>}
+                <Link to={`/competitions/${t.competition_id}`}>进入赛事</Link>
+              </Space>
+            }
+          >
             <Space direction="vertical" size={14} style={{ width: '100%' }}>
-              <Typography.Text type="secondary">
-                赛事：{comp?.title ?? t.competition_id} · 邀请码：{t.invite_code ?? '—'}
-              </Typography.Text>
+              <Space style={{ width: '100%', justifyContent: 'space-between' }} wrap>
+                <Typography.Text type="secondary">
+                  赛事：{comp?.title ?? t.competition_id}
+                  {t.school ? ` · 学校：${t.school}` : ''}
+                  {` · 邀请码：${t.invite_code ?? '—'}`}
+                </Typography.Text>
+                <Button
+                  size="small"
+                  onClick={() => {
+                    memberForm.setFieldsValue({ role_in_team: 'MEMBER' })
+                    setMemberModalTeam(t)
+                  }}
+                >
+                  添加成员 / 指导教师
+                </Button>
+              </Space>
 
               <List
                 size="small"
@@ -84,10 +176,23 @@ export default function MyTeamPage() {
                 renderItem={(m) => (
                   <List.Item>
                     <Space>
-                      <Tag color={m.role_in_team === 'CAPTAIN' ? 'blue' : m.role_in_team === 'ADVISOR' ? 'purple' : 'default'}>
-                        {m.role_in_team === 'CAPTAIN' ? '队长' : m.role_in_team === 'ADVISOR' ? '指导' : '队员'}
+                      <Tag
+                        color={
+                          m.role_in_team === 'CAPTAIN'
+                            ? 'blue'
+                            : m.role_in_team === 'ADVISOR'
+                              ? 'purple'
+                              : 'default'
+                        }
+                      >
+                        {m.role_in_team === 'CAPTAIN'
+                          ? '队长'
+                          : m.role_in_team === 'ADVISOR'
+                            ? '指导'
+                            : '队员'}
                       </Tag>
-                      {m.name ?? m.user_id} {m.email && <Typography.Text type="secondary">{m.email}</Typography.Text>}
+                      {m.name ?? m.user_id}{' '}
+                      {m.email && <Typography.Text type="secondary">{m.email}</Typography.Text>}
                     </Space>
                   </List.Item>
                 )}
@@ -103,14 +208,29 @@ export default function MyTeamPage() {
                 </Button>
               ) : (
                 <Alert
-                  type={enrollment.status === 'APPROVED' ? 'success' : enrollment.status === 'REJECTED' ? 'error' : 'info'}
+                  type={
+                    enrollment.status === 'APPROVED'
+                      ? 'success'
+                      : enrollment.status === 'REJECTED'
+                        ? 'error'
+                        : enrollment.status === 'NEEDS_INFO'
+                          ? 'warning'
+                          : 'info'
+                  }
                   showIcon
-                  message={`报名状态：${ENROLLMENT_LABEL[enrollment.status] ?? enrollment.status}`}
+                  message={`报名状态：${enrollmentLabel(enrollment.status)}`}
                   description={enrollment.review_comment ?? undefined}
                   action={
                     enrollment.status === 'APPROVED' ? (
-                      <Button size="small" onClick={() => createSubmission.mutate(enrollment.id)}>
-                        开启提交
+                      <Button
+                        size="small"
+                        type={canUpload ? 'primary' : 'default'}
+                        loading={createSubmission.isPending}
+                        onClick={() =>
+                          createSubmission.mutate({ enrollmentId: enrollment.id, comp })
+                        }
+                      >
+                        {canUpload ? '上传 / 提交作品' : '查看提交记录'}
                       </Button>
                     ) : undefined
                   }
@@ -146,95 +266,67 @@ export default function MyTeamPage() {
         </Form>
       </Modal>
 
-      <UploadModal submission={uploadFor} onClose={() => setUploadFor(null)} />
+      <Modal
+        title={`添加成员 / 指导教师${memberModalTeam ? ` · ${memberModalTeam.name}` : ''}`}
+        open={!!memberModalTeam}
+        onCancel={() => {
+          setMemberModalTeam(null)
+          memberForm.resetFields()
+        }}
+        onOk={() => memberForm.submit()}
+        confirmLoading={addMember.isPending}
+        destroyOnClose
+      >
+        <Form
+          form={memberForm}
+          layout="vertical"
+          initialValues={{ role_in_team: 'MEMBER' }}
+          onFinish={(values) => {
+            if (!memberModalTeam) return
+            addMember.mutate({ teamId: memberModalTeam.id, values })
+          }}
+        >
+          <Form.Item
+            name="role_in_team"
+            label="队内角色"
+            rules={[{ required: true, message: '请选择角色' }]}
+          >
+            <Select
+              options={[
+                { value: 'MEMBER', label: '队员 (MEMBER)' },
+                { value: 'ADVISOR', label: '指导教师 (ADVISOR)' },
+              ]}
+            />
+          </Form.Item>
+          <Form.Item
+            name="email"
+            label="邮箱"
+            rules={[
+              { required: true, message: '请输入邮箱' },
+              { type: 'email', message: '请输入有效邮箱地址' },
+            ]}
+          >
+            <Input placeholder="例如：member@example.edu" />
+          </Form.Item>
+          <Form.Item
+            name="name"
+            label="姓名"
+            extra="若该邮箱尚未注册账号，系统将自动建号（必须填写姓名）"
+          >
+            <Input placeholder="新账号必填，已注册账号选填" />
+          </Form.Item>
+          <Form.Item name="contact" label="联系方式">
+            <Input placeholder="选填（手机号或微信号）" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <SubmissionModal
+        submission={uploadCtx?.submission ?? null}
+        competitionState={uploadCtx?.competitionState}
+        submissionClosesAt={uploadCtx?.submissionClosesAt}
+        onClose={() => setUploadCtx(null)}
+      />
     </Space>
-  )
-}
-
-function UploadModal({ submission, onClose }: { submission: Submission | null; onClose: () => void }) {
-  const { message } = App.useApp()
-  const qc = useQueryClient()
-  const [file, setFile] = useState<File | null>(null)
-  const [note, setNote] = useState('')
-
-  const upload = useMutation({
-    mutationFn: () => api.uploadVersion(submission!.id, file!, note || undefined),
-    onSuccess: (v) => {
-      message.success(`已上传 v${v.version_no}`)
-      setFile(null)
-      setNote('')
-      qc.invalidateQueries({ queryKey: ['enrollments'] })
-      onClose()
-    },
-    onError: (e: Error) => message.error(e.message),
-  })
-
-  const submit = useMutation({
-    mutationFn: () => api.submitSubmission(submission!.id),
-    onSuccess: () => {
-      message.success('已正式提交')
-      qc.invalidateQueries({ queryKey: ['enrollments'] })
-      onClose()
-    },
-    onError: (e: Error) => message.error(e.message),
-  })
-
-  if (!submission) return null
-
-  return (
-    <Modal
-      title="提交作品"
-      open
-      onCancel={onClose}
-      footer={null}
-      destroyOnClose
-    >
-      <Space direction="vertical" size={14} style={{ width: '100%' }}>
-        <Space>
-          <Tag>{SUBMISSION_LABEL[submission.status] ?? submission.status}</Tag>
-          <Typography.Text type="secondary">已上传 {submission.versions.length} 个版本</Typography.Text>
-        </Space>
-
-        {submission.versions.length > 0 && (
-          <List
-            size="small"
-            dataSource={submission.versions}
-            renderItem={(v) => (
-              <List.Item>
-                v{v.version_no} · {formatBytes(null)} · {new Date(v.created_at).toLocaleString('zh-CN')}
-                {v.note && <Typography.Text type="secondary">（{v.note}）</Typography.Text>}
-              </List.Item>
-            )}
-          />
-        )}
-
-        <input
-          type="file"
-          onChange={(e) => setFile(e.target.files?.[0] ?? null)}
-          style={{ display: 'block' }}
-        />
-        <Input placeholder="版本说明（选填）" value={note} onChange={(e) => setNote(e.target.value)} />
-        <Space>
-          <Button
-            type="primary"
-            disabled={!file}
-            loading={upload.isPending}
-            onClick={() => upload.mutate()}
-          >
-            上传版本
-          </Button>
-          <Button
-            loading={submit.isPending}
-            disabled={submission.versions.length === 0 || submission.status === 'SUBMITTED'}
-            onClick={() => submit.mutate()}
-          >
-            正式提交
-          </Button>
-        </Space>
-        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-          截止时间后无法再上传；提交后再次提交会被拒绝。
-        </Typography.Text>
-      </Space>
-    </Modal>
   )
 }

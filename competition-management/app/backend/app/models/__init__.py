@@ -103,7 +103,9 @@ class Competition(Base, TimestampMixin):
     rule_profile_id: Mapped[str | None] = mapped_column(ForeignKey("rule_profiles.id"))
     created_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
 
-    rule_profile: Mapped["RuleProfile | None"] = relationship(back_populates="competitions")
+    rule_profile: Mapped["RuleProfile | None"] = relationship(
+        back_populates="competitions", lazy="selectin"
+    )
     announcements: Mapped[list["Announcement"]] = relationship(
         back_populates="competition", cascade="all, delete-orphan"
     )
@@ -165,10 +167,34 @@ class ProblemSet(Base, TimestampMixin):
     is_published: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     competition: Mapped["Competition"] = relationship(back_populates="problems")
+    attachments: Mapped[list["ProblemAttachment"]] = relationship(
+        back_populates="problem",
+        cascade="all, delete-orphan",
+        lazy="selectin",
+        order_by="ProblemAttachment.created_at",
+    )
 
     __table_args__ = (
         UniqueConstraint("competition_id", "code", name="uq_problem_competition_code"),
     )
+
+
+# ─────────────── 5b. ProblemAttachment ───────────────
+class ProblemAttachment(Base, TimestampMixin):
+    __tablename__ = "problem_attachments"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    problem_id: Mapped[str] = mapped_column(
+        ForeignKey("problem_sets.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    blob_id: Mapped[str] = mapped_column(ForeignKey("blob_objects.id"), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    mime_type: Mapped[str | None] = mapped_column(String(120))
+    uploaded_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+
+    problem: Mapped["ProblemSet"] = relationship(back_populates="attachments")
+    blob: Mapped["BlobObject"] = relationship()
 
 
 # ─────────────── 6. Team ───────────────
@@ -210,6 +236,16 @@ class TeamMember(Base, TimestampMixin):
     team: Mapped["Team"] = relationship(back_populates="members")
     user: Mapped["User"] = relationship(back_populates="memberships")
 
+    @property
+    def name(self) -> str | None:
+        u = self.__dict__.get("user")
+        return u.name if u is not None else None
+
+    @property
+    def email(self) -> str | None:
+        u = self.__dict__.get("user")
+        return u.email if u is not None else None
+
     __table_args__ = (UniqueConstraint("team_id", "user_id", name="uq_team_member"),)
 
 
@@ -232,6 +268,16 @@ class Enrollment(Base, TimestampMixin):
     submission: Mapped["Submission | None"] = relationship(
         back_populates="enrollment", uselist=False
     )
+
+    @property
+    def team_name(self) -> str | None:
+        t = self.__dict__.get("team")
+        return t.name if t is not None else None
+
+    @property
+    def team_school(self) -> str | None:
+        t = self.__dict__.get("team")
+        return t.school if t is not None else None
 
     __table_args__ = (
         UniqueConstraint("competition_id", "team_id", name="uq_enrollment_competition_team"),
@@ -305,6 +351,16 @@ class SubmissionVersion(Base, TimestampMixin):
     submission: Mapped["Submission"] = relationship(back_populates="versions")
     blob: Mapped["BlobObject"] = relationship()
 
+    @property
+    def file_name(self) -> str | None:
+        b = self.__dict__.get("blob")
+        return b.original_name if b is not None else None
+
+    @property
+    def file_size(self) -> int | None:
+        b = self.__dict__.get("blob")
+        return b.size_bytes if b is not None else None
+
     # 六条强制唯一约束之一
     __table_args__ = (
         UniqueConstraint("submission_id", "version_no", name="uq_version_submission_no"),
@@ -339,10 +395,20 @@ class ReviewTask(Base, TimestampMixin):
     # 匿名材料标识：专家只见此串，与真实 submission 的映射仅管理员可读
     material_ref: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
 
-    reviewer: Mapped["User"] = relationship()
+    reviewer: Mapped["User"] = relationship(foreign_keys=[reviewer_id])
     scores: Mapped[list["ScoreRecord"]] = relationship(
         back_populates="task", cascade="all, delete-orphan"
     )
+
+    @property
+    def reviewer_name(self) -> str | None:
+        r = self.__dict__.get("reviewer")
+        return r.name if r is not None else None
+
+    @property
+    def reviewer_email(self) -> str | None:
+        r = self.__dict__.get("reviewer")
+        return r.email if r is not None else None
 
     # 六条强制唯一约束之一
     __table_args__ = (

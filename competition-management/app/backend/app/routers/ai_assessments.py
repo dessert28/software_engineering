@@ -34,6 +34,7 @@ from app.models import (
     ReviewTask,
     Submission,
     SubmissionVersion,
+    Team,
     User,
 )
 from app.services import ai, audit
@@ -53,6 +54,9 @@ class RiskFlagOut(BaseModel):
 class AIReviewOut(BaseModel):
     id: str
     version_id: str
+    # 作品标识：管理端展示「哪个队的哪份作品」，避免只看到裸版本 ID
+    submission_id: str | None = None
+    team_name: str | None = None
     suggested_score: float | None = None
     confidence: float | None = None
     evaluation_level: str
@@ -127,8 +131,7 @@ def _review_out(record: AIReviewRecord) -> AIReviewOut:
     return AIReviewOut(
         id=record.id,
         version_id=record.version_id,
-        suggested_score=record.suggested_score,
-        confidence=record.confidence,
+        suggested_score=record.suggested_score,        confidence=record.confidence,
         evaluation_level=record.evaluation_level,
         status=record.status,
         risk_flags=_parse_risk_flags(record.risk_flags_json),
@@ -298,24 +301,28 @@ async def list_assessments(
     await _get_competition_or_404(session, competition_id)
 
     stmt = (
-        select(AIReviewRecord)
+        select(AIReviewRecord, Team.name, Submission.id)
         .join(SubmissionVersion, AIReviewRecord.version_id == SubmissionVersion.id)
         .join(Submission, SubmissionVersion.submission_id == Submission.id)
         .join(Enrollment, Submission.enrollment_id == Enrollment.id)
+        .join(Team, Enrollment.team_id == Team.id)
         .where(Enrollment.competition_id == competition_id)
     )
     if status is not None:
         stmt = stmt.where(AIReviewRecord.status == status.value)
 
-    rows = (await session.execute(stmt.order_by(AIReviewRecord.created_at.desc()))).scalars().all()
+    rows = (await session.execute(stmt.order_by(AIReviewRecord.created_at.desc()))).all()
     # 关联查询可能产生重复行，按记录主键去重
     seen: set[str] = set()
     out: list[AIReviewOut] = []
-    for row in rows:
-        if row.id in seen:
+    for record, team_name, submission_id in rows:
+        if record.id in seen:
             continue
-        seen.add(row.id)
-        out.append(_review_out(row))
+        seen.add(record.id)
+        item = _review_out(record)
+        item.team_name = team_name
+        item.submission_id = submission_id
+        out.append(item)
     return out
 
 

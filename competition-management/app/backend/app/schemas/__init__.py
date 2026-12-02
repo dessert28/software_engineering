@@ -58,6 +58,8 @@ class UserOut(ORMModel):
     role: Role
     school: str | None = None
     can_review: bool = True
+    is_active: bool = True
+    expertise: str | None = None
 
 
 class TokenOut(BaseModel):
@@ -167,11 +169,26 @@ class AnnouncementOut(ORMModel):
     created_at: datetime
 
 
+class ProblemAttachmentOut(ORMModel):
+    id: str
+    problem_id: str
+    display_name: str
+    file_size: int
+    mime_type: str | None = None
+    created_at: datetime
+
+
 class ProblemCreate(BaseModel):
     code: str = Field(min_length=1, max_length=20)
     title: str = Field(min_length=2, max_length=200)
     statement: str = ""
     is_published: bool = False
+
+
+class ProblemUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=2, max_length=200)
+    statement: str | None = None
+    is_published: bool | None = None
 
 
 class ProblemOut(ORMModel):
@@ -181,6 +198,7 @@ class ProblemOut(ORMModel):
     title: str
     statement: str
     is_published: bool
+    attachments: list[ProblemAttachmentOut] = []
 
 
 # ───────────────────────── 队伍 / 报名 ─────────────────────────
@@ -203,6 +221,8 @@ class TeamMemberOut(ORMModel):
     user_id: str
     role_in_team: TeamMemberRole
     contact: str | None
+    name: str | None = None
+    email: str | None = None
 
 
 class TeamOut(ORMModel):
@@ -231,6 +251,8 @@ class EnrollmentOut(ORMModel):
     status: EnrollmentStatus
     review_comment: str | None
     created_at: datetime
+    team_name: str | None = None
+    team_school: str | None = None
 
 
 # ───────────────────────── 提交 ─────────────────────────
@@ -248,6 +270,8 @@ class VersionOut(ORMModel):
     blob_id: str
     note: str | None
     created_at: datetime
+    file_name: str | None = None
+    file_size: int | None = None
 
 
 class SubmissionOut(ORMModel):
@@ -257,6 +281,17 @@ class SubmissionOut(ORMModel):
     current_version_id: str | None
     submitted_at: datetime | None
     versions: list[VersionOut] = []
+
+
+class AdminSubmissionItem(BaseModel):
+    id: str
+    enrollment_id: str
+    team_id: str
+    team_name: str
+    team_school: str | None = None
+    status: SubmissionStatus
+    version_count: int
+    submitted_at: datetime | None = None
 
 
 # ───────────────────────── 评审 ─────────────────────────
@@ -283,6 +318,8 @@ class ReviewTaskOut(ORMModel):
     status: ReviewTaskStatus
     due_at: datetime | None
     material_ref: str
+    reviewer_name: str | None = None
+    reviewer_email: str | None = None
 
 
 class AnonymousMaterial(BaseModel):

@@ -24,6 +24,24 @@ from app.models import Competition, ReviewTask, ScoreRecord, Submission
 # 名次并列判定容差：总分保留两位小数，容差取半个最小单位
 TIE_TOLERANCE = 0.005
 
+# 允许上传作品、提交、撤回的赛事阶段
+UPLOADABLE_STATES: set[str] = {
+    CompetitionState.RUNNING.value,
+    CompetitionState.SUBMISSION_OPEN.value,
+}
+
+# 赛题对非管理员可见的赛事阶段
+PROBLEM_VISIBLE_STATES: set[str] = {
+    CompetitionState.RUNNING.value,
+    CompetitionState.SUBMISSION_OPEN.value,
+    CompetitionState.SUBMISSION_CLOSED.value,
+    CompetitionState.REVIEWING.value,
+    CompetitionState.RESULT_PENDING.value,
+    CompetitionState.RESULT_PUBLISHED.value,
+    CompetitionState.APPEAL.value,
+    CompetitionState.ARCHIVED.value,
+}
+
 
 # ─────────────────── 生命周期 ───────────────────
 def allowed_next_states(current: CompetitionState) -> list[CompetitionState]:
@@ -56,13 +74,17 @@ def validate_transition(current: CompetitionState, target: CompetitionState, rea
 
 # ─────────────────── 时间窗判断 ───────────────────
 def is_submission_open(competition: Competition, now: datetime | None = None) -> bool:
-    """提交窗口是否开放：既看状态，也看时间节点，两者都要满足。"""
+    """提交窗口是否开放：RUNNING / SUBMISSION_OPEN 阶段，且在截止时间前。"""
     now = now or datetime.now(UTC)
-    if competition.state != CompetitionState.SUBMISSION_OPEN.value:
-        return False
-    if competition.submission_opens_at and now < _aware(competition.submission_opens_at):
+    if competition.state not in UPLOADABLE_STATES:
         return False
     if competition.submission_closes_at and now > _aware(competition.submission_closes_at):
+        return False
+    if (
+        competition.state == CompetitionState.SUBMISSION_OPEN.value
+        and competition.submission_opens_at
+        and now < _aware(competition.submission_opens_at)
+    ):
         return False
     return True
 
@@ -80,8 +102,8 @@ def ensure_submittable(competition: Competition, submission: Submission) -> None
 
 def ensure_version_before_deadline(competition: Competition, now: datetime | None = None) -> None:
     now = now or datetime.now(UTC)
-    if competition.state != CompetitionState.SUBMISSION_OPEN.value:
-        raise HTTPException(status.HTTP_409_CONFLICT, "赛事未处于提交开放状态")
+    if competition.state not in UPLOADABLE_STATES:
+        raise HTTPException(status.HTTP_409_CONFLICT, "赛事未处于可提交阶段")
     if competition.submission_closes_at and now > _aware(competition.submission_closes_at):
         raise HTTPException(status.HTTP_409_CONFLICT, "已过提交截止时间")
 
