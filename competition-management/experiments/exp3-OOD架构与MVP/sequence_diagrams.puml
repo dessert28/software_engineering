@@ -1,0 +1,137 @@
+@startuml
+title 图 3-3　UC-003 上传与提交论文版本（含截止锁定）
+skinparam shadowing false
+autonumber
+actor "队长" as Leader
+participant "SubmissionController" as SC
+participant "SubmissionService" as SS
+participant "RulesService" as RS
+participant "SubmissionDAO" as DAO
+participant "AuditLog" as AUDIT
+
+Leader -> SC : submit(submissionId, versionId)
+SC -> SC : 鉴权：队伍成员或 ADMIN
+SC -> SS : submit(submissionId, versionId, operator)
+SS -> DAO : findById(submissionId) -> Submission
+DAO --> SS : Submission(status, current_version_id)
+SS -> RS : is_submission_open(competition, now) -> bool
+RS --> SS : bool（状态 + 时间窗）
+
+alt 窗口开放 且 versionId 存在 且 status ∉ {SUBMITTED, LOCKED}
+  SS -> DAO : save(status=SUBMITTED, submittedAt=now) -> void
+  DAO --> SS : 已保存
+  SS -> AUDIT : record(SUBMIT, objectId=submissionId, after={version_id}) -> logId
+  AUDIT --> SS : logId
+  SS --> SC : SubmissionDTO(status=SUBMITTED)
+  SC --> Leader : 200 + SubmissionDTO（提交回执）
+else 窗口关闭 / 已过截止
+  RS --> SS : false
+  SS --> SC : HTTP 409（状态不变）
+  SC --> Leader : 409 + "当前不在提交时间窗内"
+else 无版本 / 已提交 / 已锁定
+  SS --> SC : HTTP 409（状态不变）
+  SC --> Leader : 409 + "未上传版本" 或 "请先撤回"
+end
+
+note over SS, AUDIT
+  幂等：同一版本重复提交不产生第二条 SUBMIT 审计；
+  截止后版本自动锁定，撤回必须记录授权原因与操作者。
+end note
+
+newpage
+
+title 图 3-4　UC-002 队伍报名与资格审核
+skinparam shadowing false
+autonumber
+actor "队长" as Leader
+participant "TeamController" as TC
+participant "EnrollmentService" as ES
+participant "CompetitionDAO" as DAO
+actor "管理员" as Admin
+participant "AuditLog" as AUDIT
+
+Leader -> TC : registerTeam(teamInfo, competitionId)
+TC -> TC : 鉴权：CAPTAIN + 参数校验
+TC -> ES : registerTeam(teamInfo, competitionId) -> TeamDTO
+ES -> DAO : findById(competitionId) -> Competition
+DAO --> ES : Competition(state, ruleProfile)
+ES -> ES : 校验 state=REGISTRATION_OPEN、人数、成员资格、重复报名
+
+alt 校验通过
+  ES -> DAO : save(Team, Enrollment(status=PENDING)) -> void
+  DAO --> ES : 队伍与报名编号
+  ES -> AUDIT : record(CREATE, Enrollment, operator=Leader) -> logId
+  ES --> TC : TeamDTO + EnrollmentDTO(PENDING)
+  TC --> Leader : 201 + 报名回执
+else 重复报名 / 人数不符 / 报名截止
+  ES --> TC : 拒绝 + 具体校验项
+  TC --> Leader : 409 + 提示（状态不变）
+end
+
+Admin -> TC : review(enrollmentId, decision, comment)
+TC -> ES : review(enrollmentId, decision, comment) -> EnrollmentDTO
+ES -> DAO : save(Enrollment.status=APPROVED/REJECTED/NEEDS_INFO)
+DAO --> ES : 已保存
+ES -> AUDIT : record(UPDATE, Enrollment, before, after, reason=comment) -> logId
+ES --> TC : EnrollmentDTO(审核结果)
+TC --> Admin : 200 + EnrollmentDTO
+TC --> Leader : 通知审核结果与原因
+
+note over ES, DAO
+  资格判定由人工审核给出；系统只校验规则并提供审计留痕。
+end note
+
+newpage
+
+title 图 3-5　UC-004 匿名评审任务分配与评分提交
+skinparam shadowing false
+autonumber
+actor "管理员" as Admin
+actor "专家" as Expert
+participant "ReviewController" as RC
+participant "ReviewService" as RS
+participant "MaterialRef" as MR
+participant "ScoreService" as SS
+participant "AuditLog" as AUDIT
+
+Admin -> RC : assignTask(submissionId, expertId, rubricId)
+RC -> RS : assign(expertId, submissionId, rubricId) -> ReviewTaskDTO
+RS -> RS : 校验提交已截止、专家可用、回避关系、重复分配
+
+alt 无回避冲突 且 未重复分配
+  RS -> MR : anonymize(SubmissionVersion) -> MaterialRef(uuid)
+  MR --> RS : materialRef
+  RS -> AUDIT : record(CREATE, ReviewTask, after={materialRef}) -> logId
+  RS --> RC : ReviewTaskDTO(taskId, materialRef, dueAt)
+  RC --> Admin : 201 + ReviewTaskDTO
+else 回避冲突 / 重复分配
+  RS --> RC : 409 + 原因
+  RC --> Admin : 拒绝并提示替换专家
+end
+
+Expert -> RC : getMaterial(taskId)
+RC -> MR : resolve(taskId) -> materialRef
+MR --> RC : AnonymousMaterialDTO（无队名/学校/成员）
+RC --> Expert : 匿名材料 + 评分表
+
+Expert -> RC : submitScore(taskId, dimensionScores, comment)
+RC -> SS : computeTotal(dimensionScores, rubric) -> float
+SS --> RC : totalScore（[0,100]，两位小数）
+RC -> RC : 校验评语 ≥10 字、分值范围、任务未提交
+
+alt 校验通过
+  RC -> AUDIT : record(SCORE, ScoreRecord, authority=HUMAN) -> logId
+  RC --> Expert : 201 + ScoreRecordDTO
+  Expert -> Admin : （看板）任务状态 SUBMITTED
+else 分值越界 / 评语过短 / 重复提交
+  RC --> Expert : 400/409 + 具体评分项
+else 任务逾期
+  RS -> AUDIT : record(EXCEPTION, OVERDUE) -> logId
+  RC --> Expert : 任务状态 OVERDUE，需管理员替换或延期
+end
+
+note over MR, Expert
+  匿名约束：专家只接触 materialRef，映射表仅管理员可读；
+  AI 结果若存在，authority=ADVISORY，只展示风险标记，不暴露分数、不加权。
+end note
+@enduml

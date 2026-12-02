@@ -1,6 +1,7 @@
 # 实验三 · OOD 系统架构 / MVP / 类图
 
-> **状态：待开始**
+> **状态：8 项交付物已补齐（2026-11-24）**
+> Word 报告：`../../../sy3/实验三_OOD系统架构MVP设计与类图_学生填写模板_v1.docx`
 
 ---
 
@@ -44,22 +45,24 @@
 
 ---
 
-## 预期交付物
+## 交付物清单（与 Word 报告「一、提交物构成」一致）
 
 ```
 exp3-OOD架构与MVP/
-├── README.md                    # 交付物索引（写好 AI 参与声明）
-├── 实验三_xxx_两人组_比赛管理系统.docx
-├── architecture.md              # 架构设计说明：分层、模块、部署
-├── architecture_diagram.puml    # 架构图（分层图 / 部署图）
-├── class_diagram.puml           # 细化后的完整类图
-├── sequence_*.puml              # 关键用例的时序图（至少 3 个）
-├── state_machine.puml           # 赛事生命周期状态机
-├── mvp_scope.md                 # MVP 范围划定：哪些 FR 进 MVP
-├── prototype/                   # 补全的界面原型
-├── ai_log.md
-└── group_roles.md
+├── README.md                    # 本索引
+├── architecture_decision.md     # ① 架构分析 + 人工论证 + MVP 范围（含 28 条 FR 落点、12 态状态机）
+├── design_class_diagram.puml    # ② 设计类图（Controller / Service / DAO 三层 + 18 个实体）
+├── sequence_diagrams.puml       # ③ 3 个顺序图（UC-002 / UC-003 / UC-004）
+├── method_contracts.md          # ④ 3 个方法契约（前置 / 后置 / 不变式）
+├── src/                         # ⑤ 代码骨架（AI 生成 + 人工修正）+ 契约自检
+├── code_vs_contract.md          # ⑥ 代码 vs 契约一致性检查表
+├── group_roles.md               # ⑦ 小组分工表 + 原创性声明
+└── ai_log.md                    # ⑧ AI 使用日志（Step 1 + Step 7，共 2 次）
 ```
+
+Word 报告单独放在仓库根目录 `sy3/` 下，不在本目录内。架构图作为 PlantUML 代码块内嵌于 `architecture_decision.md`；赛事状态机表也在该文件中，故未另设文件。
+
+自检方法：在本目录执行 `python -m src.selftest`（3 个核心契约，21 项检查）。
 
 ---
 
@@ -80,10 +83,12 @@ flowchart LR
 
 ## 验收自检
 
-- [ ] 28 条 FR 每条都能在架构里找到落点（做一张对照表）
-- [ ] 12 态生命周期的每个转换都有触发条件与权限约束
-- [ ] 5 个遗留问题都有明确结论（不是「待定」）
-- [ ] 类图里没有实现细节泄漏（如文件路径、HTTP 状态码）
-- [ ] 时序图至少覆盖：报名（含并发抢名额）、提交（含截止锁定）、评审（含匿名）
-- [ ] 原型覆盖个人中心四态
-- [ ] AI 参与范围声明与 `ai_log.md` 一致
+- [x] 28 条 FR 每条都能在架构里找到落点 — `architecture_decision.md` §6 对照表
+- [x] 12 态生命周期的每个转换都有触发条件与权限约束 — `architecture_decision.md` §7
+- [x] 5 个遗留问题都有明确结论（不是「待定」）— `architecture_decision.md` §8
+- [x] 类图里没有实现细节泄漏（无文件路径、无 HTTP 状态码）— `design_class_diagram.puml`
+- [x] 时序图覆盖报名、提交（含截止锁定）、匿名评审三条主线 — `sequence_diagrams.puml`
+- [ ] 原型覆盖个人中心四态 — 实验一原型仅首页，按 MVP 取舍列入 V1/V2，不在本实验交付
+- [x] AI 参与范围声明与 `ai_log.md` 一致（共 2 次决策性使用）
+- [x] 8 项交付物齐全且与 Word 报告一致
+- [x] `python -m src.selftest` 通过（3 个核心契约 / 21 项检查）

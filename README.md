@@ -83,7 +83,7 @@ flowchart LR
 |---|---|---|---|
 | 实验一 | 功能性需求分析 | [exp1-功能性需求分析](competition-management/experiments/exp1-功能性需求分析/README.md) | ✅ 完成 |
 | 实验二 | 业务对象识别与用例图建模 | [exp2-业务对象识别与用例图建模](competition-management/experiments/exp2-业务对象识别与用例图建模/README.md) | ✅ 完成 |
-| 实验三 | OOD 系统架构 / MVP / 类图 | [exp3-OOD架构与MVP](competition-management/experiments/exp3-OOD架构与MVP/) | ⬜ 待开始 |
+| 实验三 | OOD 系统架构 / MVP / 类图 | [exp3-OOD架构与MVP](competition-management/experiments/exp3-OOD架构与MVP/) | ✅ 完成 |
 | 实验四 | 人机协同开发 · AI 代码生成 | — | ⬜ 未开始 |
 | 实验五 | 人机协同开发 · AI 代码评审 | — | ⬜ 未开始 |
 | 实验六 | 人机协同开发 · 综合交付 | — | ⬜ 未开始 |

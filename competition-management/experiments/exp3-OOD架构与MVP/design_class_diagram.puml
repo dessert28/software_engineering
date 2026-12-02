@@ -1,0 +1,376 @@
+@startuml
+title 数学建模比赛管理系统——设计类图（三层 + 领域实体）
+skinparam classAttributeIconSize 0
+skinparam shadowing false
+skinparam linetype ortho
+skinparam packageStyle rectangle
+
+enum CompetitionState {
+  DRAFT
+  REGISTRATION_OPEN
+  REGISTRATION_CLOSED
+  QUALIFICATION_REVIEW
+  RUNNING
+  SUBMISSION_OPEN
+  SUBMISSION_CLOSED
+  REVIEWING
+  RESULT_PENDING
+  RESULT_PUBLISHED
+  APPEAL
+  ARCHIVED
+}
+
+enum ReviewTaskStatus {
+  ASSIGNED
+  IN_PROGRESS
+  SUBMITTED
+  OVERDUE
+  REPLACED
+}
+
+enum ScoreAuthority {
+  HUMAN
+  REVIEW
+  ADVISORY
+}
+
+enum SubmissionStatus {
+  DRAFT
+  SUBMITTED
+  WITHDRAWN
+  LOCKED
+}
+
+package "表现层 · Controller（MVC）" {
+  class CompetitionController {
+    + publish(id: str, reason: str): CompetitionDTO
+    + archive(id: str, reason: str): ArchiveDTO
+    + get(id: str): CompetitionDTO
+  }
+  class TeamController {
+    + registerTeam(teamInfo: TeamDTO, competitionId: str): TeamDTO
+    + addMember(teamId: str, user: UserDTO): TeamDTO
+  }
+  class EnrollmentController {
+    + apply(teamId: str, competitionId: str): EnrollmentDTO
+    + review(enrollmentId: str, decision: str, comment: str): EnrollmentDTO
+  }
+  class SubmissionController {
+    + uploadVersion(submissionId: str, file: File, note: str): VersionDTO
+    + submit(submissionId: str, versionId: str): SubmissionDTO
+    + withdraw(submissionId: str): SubmissionDTO
+  }
+  class ReviewController {
+    + assignTask(taskId: str, expertId: str, rubricId: str): ReviewTaskDTO
+    + submitScore(taskId: str, dimensionScores: Map, comment: str): ScoreRecordDTO
+    + getMaterial(taskId: str): AnonymousMaterialDTO
+  }
+  class ResultController {
+    + aggregate(competitionId: str, strategy: str): ResultDTO
+    + publish(resultId: str): ResultDTO
+  }
+}
+
+package "服务层 · Service（业务规则）" {
+  class RulesService {
+    + validate_transition(current: CompetitionState, target: CompetitionState, reason: str): void
+    + allowed_next_states(current: CompetitionState): List
+    + is_submission_open(comp: Competition, now: DateTime): bool
+    + ensure_submittable(comp: Competition, sub: Submission): void
+  }
+  class CompetitionService {
+    + publish(id: str, reason: str): CompetitionDTO
+    + transition(id: str, target: CompetitionState, reason: str): void
+  }
+  class EnrollmentService {
+    + registerTeam(teamInfo: TeamDTO, competitionId: str): TeamDTO
+    + review(enrollmentId: str, decision: str, comment: str): EnrollmentDTO
+  }
+  class SubmissionService {
+    + submit(submissionId: str, versionId: str, operator: User): SubmissionDTO
+    + withdraw(submissionId: str, operator: User): SubmissionDTO
+  }
+  class ReviewService {
+    + assign(expertId: str, submissionId: str, rubricId: str): ReviewTaskDTO
+    + anonymize(version: SubmissionVersion): MaterialRef
+    + markOverdue(tasks: List, now: DateTime): int
+  }
+  class ScoreService {
+    + aggregate(scores: List, strategy: str): float
+    + computeTotal(dimension: Map, rubric: List): float
+    + assignRanks(rows: List): Map
+  }
+  class AIService {
+    + assessVersion(versionId: str): AIReviewRecord
+    + evaluateEscalations(competitionId: str): List
+  }
+  class AuditService {
+    + record(action: str, objectType: str, objectId: str, operator: User, before: Map, after: Map, reason: str): AuditLog
+  }
+}
+
+package "数据访问层 · DAO" {
+  class CompetitionDAO <<DAO>> {
+    + findById(id: str): Competition
+    + save(comp: Competition): void
+  }
+  class SubmissionDAO <<DAO>> {
+    + findById(id: str): Submission
+    + findByVersion(versionId: str): SubmissionVersion
+    + save(sub: Submission): void
+  }
+  class ReviewDAO <<DAO>> {
+    + findTasks(competitionId: str): List
+    + findByMaterialRef(ref: str): ReviewTask
+    + save(task: ReviewTask): void
+  }
+  class ScoreDAO <<DAO>> {
+    + findByTask(taskId: str): List
+    + save(record: ScoreRecord): void
+  }
+  class AuditDAO <<DAO>> {
+    + append(log: AuditLog): void
+    + findByCompetition(id: str): List
+  }
+}
+
+package "领域实体 · Entity（实验二 17 项 + MaterialRef）" {
+  abstract class User {
+    - userId: str
+    - name: str
+    - role: str
+    - contact: str
+    - school: str
+    + login(): bool
+  }
+  class Admin {
+    + createCompetition(): Competition
+    + assignReviewTask(): ReviewTask
+    + publishResult(): CompetitionResult
+  }
+  class Expert {
+    - expertise: str
+    - canReview: bool
+    + submitScore(): ScoreRecord
+  }
+  class Advisor {
+    + viewTeam(): Team
+  }
+  class Leader {
+    + registerTeam(): Team
+    + submitVersion(): SubmissionVersion
+  }
+  class Member {
+    + viewTeam(): Team
+  }
+  class Competition {
+    - competitionId: str
+    - name: str
+    - edition: str
+    - organization: str
+    - state: CompetitionState
+    - dateRange: Map
+    - ruleProfile: RuleProfile
+    + publish(reason: str): void
+    + archive(reason: str): ArchiveRecord
+  }
+  class RuleProfile {
+    - ruleId: str
+    - version: str
+    - deadlines: Map
+    - rubric: List
+    - thresholds: Map
+    - published: bool
+    + validateTimeline(): bool
+    + publish(): void
+  }
+  class Announcement {
+    - announcementId: str
+    - title: str
+    - content: str
+    - scope: str
+    - status: str
+    + withdraw(): void
+  }
+  class ProblemSet {
+    - problemId: str
+    - text: str
+    - attachments: List
+    - version: str
+    + bindCompetition(): void
+  }
+  class Team {
+    - teamId: str
+    - teamName: str
+    - school: str
+    - members: List
+    - advisor: Advisor
+    + addMember(user: User): void
+  }
+  class Enrollment {
+    - enrollmentId: str
+    - status: str
+    - reviewComment: str
+    - reviewer: Admin
+    + review(decision: str, comment: str): void
+  }
+  class SubmissionAsset {
+    - submissionId: str
+    - fileType: str
+    - sha256: str
+    - versions: List
+    + validateFile(): bool
+  }
+  class SubmissionVersion {
+    - versionId: str
+    - versionNo: int
+    - sha256: str
+    - locked: bool
+    - submittedAt: DateTime
+    + lock(): void
+    + withdraw(): void
+  }
+  class ReviewTask {
+    - taskId: str
+    - status: ReviewTaskStatus
+    - dueAt: DateTime
+    - materialRef: MaterialRef
+    - rubric: RubricProfile
+    + assign(): void
+    + replace(): void
+  }
+  class MaterialRef {
+    - refId: str
+    - uuid: str
+    - versionId: str
+    - visibleTo: str
+    + reveal(): SubmissionVersion
+  }
+  class RubricProfile {
+    - rubricId: str
+    - name: str
+    - version: str
+    - weights: Map
+    - published: bool
+    + calcTotal(dimension: Map): float
+  }
+  class ScoreRecord {
+    - scoreId: str
+    - totalScore: float
+    - comment: str
+    - authority: ScoreAuthority
+    - submittedAt: DateTime
+    + validate(): bool
+  }
+  class CompetitionResult {
+    - resultId: str
+    - scores: List
+    - awards: List
+    - publishedAt: DateTime
+    + publish(): void
+  }
+  class Appeal {
+    - appealId: str
+    - content: str
+    - evidence: List
+    - status: str
+    + resolve(): void
+  }
+  class AuditLog {
+    - logId: str
+    - objectType: str
+    - beforeValue: Map
+    - afterValue: Map
+    - operator: User
+    - time: DateTime
+    - reason: str
+    + record(): void
+  }
+  class ArchiveRecord {
+    - archiveId: str
+    - files: List
+    - format: str
+    - readOnly: bool
+    + export(): void
+  }
+  class CollaborationNote {
+    - noteId: str
+    - content: str
+    - author: User
+    - createdAt: DateTime
+    + add(): void
+  }
+}
+
+' 表现层 → 服务层：单向依赖
+CompetitionController --> CompetitionService
+CompetitionController --> AuditService
+TeamController --> EnrollmentService
+EnrollmentController --> EnrollmentService
+SubmissionController --> SubmissionService
+SubmissionController --> AuditService
+ReviewController --> ReviewService
+ReviewController --> ScoreService
+ResultController --> ScoreService
+ResultController --> CompetitionService
+
+' 服务层 → DAO：单向依赖
+CompetitionService --> CompetitionDAO
+EnrollmentService --> CompetitionDAO
+SubmissionService --> SubmissionDAO
+SubmissionService --> RulesService
+ReviewService --> ReviewDAO
+ReviewService --> AuditService
+ScoreService --> ScoreDAO
+AIService --> ReviewDAO
+AuditService --> AuditDAO
+
+' DAO → 实体
+CompetitionDAO ..> Competition
+SubmissionDAO ..> SubmissionAsset
+SubmissionDAO ..> SubmissionVersion
+ReviewDAO ..> ReviewTask
+ReviewDAO ..> MaterialRef
+ScoreDAO ..> ScoreRecord
+AuditDAO ..> AuditLog
+
+' 领域关系（沿用实验二，补充 MaterialRef）
+User <|-- Admin
+User <|-- Expert
+User <|-- Advisor
+User <|-- Leader
+User <|-- Member
+Team "1" o-- "1..*" User : members
+Team "1" -- "1" Leader : leads
+Team "0..*" --> "1" Competition : applies
+Team "1" -- "0..1" Advisor : advised
+Competition "1" *-- "1..*" RuleProfile : versions
+Competition "1" *-- "0..*" Announcement : posts
+Competition "1" *-- "0..*" ProblemSet : publishes
+Team "1" -- "0..1" Enrollment : requests
+Team "1" *-- "0..1" SubmissionAsset : owns
+SubmissionAsset "1" *-- "0..*" SubmissionVersion : versions
+ReviewTask "0..*" --> "1" SubmissionVersion : reviews
+ReviewTask "0..*" --> "1" RubricProfile : uses
+ReviewTask "0..*" --> "1" Expert : assigned
+ReviewTask "1" *-- "0..1" ScoreRecord : produces
+ReviewTask "1" --> "1" MaterialRef : uses
+MaterialRef "1" --> "1" SubmissionVersion : maps
+CompetitionResult "1" -- "0..*" ScoreRecord : aggregates
+CompetitionResult "0..*" --> "1" Competition : for
+Appeal "0..*" --> "1" CompetitionResult : challenges
+AuditLog "0..*" --> "1" Competition : tracks
+ArchiveRecord "0..*" --> "1" Competition : archives
+CollaborationNote "0..*" --> "1" Team : belongs
+User "1" -- "0..*" AuditLog : operates
+User "1" -- "0..*" Appeal : files
+
+note right of MaterialRef
+  匿名映射：专家只见随机 UUID，
+  真实版本映射仅管理员可读
+end note
+note bottom of SubmissionService
+  submit 契约见 method_contracts.md；
+  时间窗与状态校验由 RulesService 承担
+end note
+@enduml
