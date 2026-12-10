@@ -1,20 +1,31 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { PlusOutlined } from '@ant-design/icons'
+import {
+  AppstoreOutlined,
+  ArrowRightOutlined,
+  PlusOutlined,
+  SafetyCertificateOutlined,
+  TableOutlined,
+  TeamOutlined,
+} from '@ant-design/icons'
 import {
   App,
   Button,
   Card,
   Col,
   DatePicker,
+  Empty,
   Form,
   Input,
   InputNumber,
   Modal,
   Popconfirm,
   Row,
+  Segmented,
   Space,
+  Steps,
+  Switch,
   Table,
   Tag,
   Typography,
@@ -24,6 +35,7 @@ import type { Dayjs } from 'dayjs'
 
 import { api, type Competition, type CompetitionPayload } from '../api/client'
 import { useAuth } from '../components/AuthContext'
+import CountdownBadge from '../components/CountdownBadge'
 import { stateColor, stateLabel } from '../lib/labels'
 
 interface CompetitionFormValues {
@@ -33,10 +45,19 @@ interface CompetitionFormValues {
   description?: string
   min_team_size?: number
   max_team_size?: number
+  require_school_review?: boolean
   registration_opens_at?: Dayjs
   registration_closes_at?: Dayjs
   submission_opens_at?: Dayjs
   submission_closes_at?: Dayjs
+}
+
+function stageStepIndex(state: string): number {
+  if (['DRAFT', 'REGISTRATION_OPEN', 'REGISTRATION_CLOSED', 'QUALIFICATION_REVIEW'].includes(state))
+    return 0
+  if (['RUNNING', 'SUBMISSION_OPEN', 'SUBMISSION_CLOSED'].includes(state)) return 1
+  if (['REVIEWING', 'RESULT_PENDING'].includes(state)) return 2
+  return 3
 }
 
 export default function CompetitionListPage() {
@@ -45,6 +66,7 @@ export default function CompetitionListPage() {
   const { message } = App.useApp()
   const qc = useQueryClient()
   const [createOpen, setCreateOpen] = useState(false)
+  const [viewMode, setViewMode] = useState<'cards' | 'table'>('cards')
   const [form] = Form.useForm<CompetitionFormValues>()
 
   const { data, isLoading } = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
@@ -58,6 +80,7 @@ export default function CompetitionListPage() {
         description: values.description?.trim() || undefined,
         min_team_size: values.min_team_size,
         max_team_size: values.max_team_size,
+        require_school_review: values.require_school_review ?? false,
         registration_opens_at: values.registration_opens_at?.toISOString(),
         registration_closes_at: values.registration_closes_at?.toISOString(),
         submission_opens_at: values.submission_opens_at?.toISOString(),
@@ -83,18 +106,43 @@ export default function CompetitionListPage() {
     onError: (e: Error) => message.error(e.message),
   })
 
+  const list = data ?? []
+  const activeSubmissionCount = list.filter((c) =>
+    ['REGISTRATION_OPEN', 'RUNNING', 'SUBMISSION_OPEN'].includes(c.state),
+  ).length
+  const reviewingCount = list.filter((c) =>
+    ['SUBMISSION_CLOSED', 'REVIEWING', 'RESULT_PENDING'].includes(c.state),
+  ).length
+  const publishedCount = list.filter((c) =>
+    ['RESULT_PUBLISHED', 'APPEAL', 'ARCHIVED'].includes(c.state),
+  ).length
+
   const columns: ColumnsType<Competition> = [
     {
       title: '赛事名称',
       dataIndex: 'title',
-      render: (title: string, row) => <Link to={`/competitions/${row.id}`}>{title}</Link>,
+      render: (title: string, row) => (
+        <Space direction="vertical" size={2}>
+          <Link to={`/competitions/${row.id}`} style={{ fontWeight: 600 }}>
+            {title}
+          </Link>
+          <Space size={6}>
+            {row.organizer && (
+              <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                {row.organizer}
+              </Typography.Text>
+            )}
+            {row.require_school_review && <Tag color="cyan">需学校审核</Tag>}
+          </Space>
+        </Space>
+      ),
     },
-    { title: '届次', dataIndex: 'edition', width: 120, render: (v: string | null) => v ?? '—' },
+    { title: '届次', dataIndex: 'edition', width: 140, render: (v: string | null) => v ?? '—' },
     {
       title: '状态',
       dataIndex: 'state',
       width: 130,
-      filters: [...new Set((data ?? []).map((c) => c.state))].map((s) => ({
+      filters: [...new Set(list.map((c) => c.state))].map((s) => ({
         text: stateLabel(s),
         value: s,
       })),
@@ -103,14 +151,19 @@ export default function CompetitionListPage() {
     },
     {
       title: '队伍规模',
-      width: 120,
+      width: 110,
       render: (_, row) => `${row.min_team_size}–${row.max_team_size} 人`,
     },
     {
-      title: '提交截止',
+      title: '提交锁窗倒计时',
       dataIndex: 'submission_closes_at',
-      width: 180,
-      render: (v: string | null) => (v ? new Date(v).toLocaleString('zh-CN') : '未设置'),
+      width: 230,
+      render: (v: string | null, row) =>
+        v ? (
+          <CountdownBadge submissionClosesAt={v} state={row.state} />
+        ) : (
+          <Typography.Text type="secondary">未设置</Typography.Text>
+        ),
     },
     ...(isAdmin
       ? [
@@ -139,18 +192,78 @@ export default function CompetitionListPage() {
   ]
 
   return (
-    <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 16 }}>
-        <div>
-          <Typography.Title level={4} style={{ marginBottom: 4 }}>
-            赛事列表
-          </Typography.Title>
-          <Typography.Text type="secondary">
+    <Space direction="vertical" size={18} style={{ width: '100%' }}>
+      <div className="mmcm-hero-banner mmcm-grid-bg">
+        <Row gutter={[20, 16]} align="middle">
+          <Col xs={24} lg={14}>
+            <Space direction="vertical" size={8}>
+              <Space wrap>
+                <span className="mmcm-hero-chip">校内赛 · 校际选拔赛 · 72h 赛期规范</span>
+                <span className="mmcm-hero-chip">核心机制：双盲评阅 + 名额划线</span>
+              </Space>
+              <Typography.Title level={3} style={{ color: '#fff', margin: 0 }}>
+                数学建模赛事中心
+              </Typography.Title>
+              <Typography.Text style={{ color: '#cbd5e1', fontSize: 13 }}>
+                完整串联「报名资格审 → 72h 集中赛期与版本迭代 → 提交前学校审核 → MaterialRef 双盲评审 → 名额比例划线与边界复审」。
+              </Typography.Text>
+            </Space>
+          </Col>
+          <Col xs={24} lg={10}>
+            <Row gutter={[10, 10]}>
+              <Col span={12}>
+                <div className="mmcm-stat-tile">
+                  <div style={{ fontSize: 12, color: '#94a3b8' }}>平台赛事总数</div>
+                  <div className="mmcm-mono" style={{ fontSize: 22, fontWeight: 700, color: '#fff' }}>
+                    {list.length}
+                  </div>
+                </div>
+              </Col>
+              <Col span={12}>
+                <div className="mmcm-stat-tile">
+                  <div style={{ fontSize: 12, color: '#94a3b8' }}>报名 / 提交进行中</div>
+                  <div className="mmcm-mono" style={{ fontSize: 22, fontWeight: 700, color: '#38bdf8' }}>
+                    {activeSubmissionCount}
+                  </div>
+                </div>
+              </Col>
+              <Col span={12}>
+                <div className="mmcm-stat-tile">
+                  <div style={{ fontSize: 12, color: '#94a3b8' }}>双盲评审 / 复核中</div>
+                  <div className="mmcm-mono" style={{ fontSize: 22, fontWeight: 700, color: '#2dd4bf' }}>
+                    {reviewingCount}
+                  </div>
+                </div>
+              </Col>
+              <Col span={12}>
+                <div className="mmcm-stat-tile">
+                  <div style={{ fontSize: 12, color: '#94a3b8' }}>已发布成绩 / 归档</div>
+                  <div className="mmcm-mono" style={{ fontSize: 22, fontWeight: 700, color: '#fbbf24' }}>
+                    {publishedCount}
+                  </div>
+                </div>
+              </Col>
+            </Row>
+          </Col>
+        </Row>
+      </div>
+
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+        <Space>
+          <Segmented
+            value={viewMode}
+            onChange={(v) => setViewMode(v as 'cards' | 'table')}
+            options={[
+              { label: '卡片视图', value: 'cards', icon: <AppstoreOutlined /> },
+              { label: '表格视图', value: 'table', icon: <TableOutlined /> },
+            ]}
+          />
+          <Typography.Text type="secondary" style={{ fontSize: 13 }}>
             {isAdmin
-              ? '点击赛事进入详情，可在详情页执行状态迁移、分配评审与发布成绩。'
-              : '点击赛事查看详情与公告；报名请在「我的队伍」中操作。'}
+              ? '管理员可创建赛事、配置学校审核开关并推进 12 态生命周期。'
+              : '点击进入赛事查看公告与赛题；校审与作品提交在「我的队伍」或赛事详情内完成。'}
           </Typography.Text>
-        </div>
+        </Space>
         {isAdmin && (
           <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
             新建赛事
@@ -158,21 +271,118 @@ export default function CompetitionListPage() {
         )}
       </div>
 
-      <Card styles={{ body: { padding: 0 } }}>
-        <Table
-          rowKey="id"
-          loading={isLoading}
-          columns={columns}
-          dataSource={data ?? []}
-          pagination={false}
-          locale={{ emptyText: '暂无赛事' }}
-        />
-      </Card>
+      {viewMode === 'table' ? (
+        <Card className="mmcm-card" styles={{ body: { padding: 0 } }}>
+          <Table
+            rowKey="id"
+            loading={isLoading}
+            columns={columns}
+            dataSource={list}
+            pagination={false}
+            locale={{ emptyText: '暂无赛事' }}
+          />
+        </Card>
+      ) : list.length === 0 && !isLoading ? (
+        <Card className="mmcm-card">
+          <Empty description="暂无赛事" />
+        </Card>
+      ) : (
+        <Row gutter={[16, 16]}>
+          {list.map((c) => (
+            <Col xs={24} lg={12} key={c.id}>
+              <Card className="mmcm-comp-card" loading={isLoading}>
+                <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+                    <Space direction="vertical" size={4}>
+                      <Space wrap size={6}>
+                        <Tag color={stateColor(c.state)}>{stateLabel(c.state)}</Tag>
+                        {c.require_school_review && (
+                          <Tag color="cyan" icon={<SafetyCertificateOutlined />}>
+                            提交前学校审核
+                          </Tag>
+                        )}
+                        {c.edition && <Tag>{c.edition}</Tag>}
+                      </Space>
+                      <Typography.Title level={5} style={{ margin: 0 }}>
+                        <Link to={`/competitions/${c.id}`} style={{ color: '#0f172a' }}>
+                          {c.title}
+                        </Link>
+                      </Typography.Title>
+                    </Space>
+                    {isAdmin && c.state === 'DRAFT' && (
+                      <Popconfirm
+                        title="确认删除该草稿赛事？"
+                        okText="删除"
+                        cancelText="取消"
+                        onConfirm={() => deleteComp.mutate(c.id)}
+                      >
+                        <Button type="link" size="small" danger>
+                          删除
+                        </Button>
+                      </Popconfirm>
+                    )}
+                  </div>
+
+                  {c.description && (
+                    <Typography.Paragraph
+                      type="secondary"
+                      ellipsis={{ rows: 2 }}
+                      style={{ marginBottom: 0, fontSize: 13 }}
+                    >
+                      {c.description}
+                    </Typography.Paragraph>
+                  )}
+
+                  <Steps
+                    size="small"
+                    current={stageStepIndex(c.state)}
+                    items={[
+                      { title: '组队资格审' },
+                      { title: '72h赛期/校审' },
+                      { title: '双盲评阅' },
+                      { title: '划线公示' },
+                    ]}
+                  />
+
+                  <div
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      gap: 10,
+                      paddingTop: 10,
+                      borderTop: '1px solid #edf1f7',
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    <Space wrap size={10}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        <TeamOutlined /> {c.min_team_size}–{c.max_team_size} 人
+                      </Typography.Text>
+                      {c.organizer && (
+                        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                          {c.organizer}
+                        </Typography.Text>
+                      )}
+                      <CountdownBadge submissionClosesAt={c.submission_closes_at} state={c.state} />
+                    </Space>
+                    <Link to={`/competitions/${c.id}`}>
+                      <Button type="primary" size="small" ghost icon={<ArrowRightOutlined />} iconPosition="end">
+                        进入工作台
+                      </Button>
+                    </Link>
+                  </div>
+                </Space>
+              </Card>
+            </Col>
+          ))}
+        </Row>
+      )}
 
       <Modal
-        title="新建赛事"
+        title="新建数模赛事"
         open={createOpen}
-        width={640}
+        width={660}
         onCancel={() => setCreateOpen(false)}
         onOk={() => form.submit()}
         confirmLoading={createComp.isPending}
@@ -182,7 +392,7 @@ export default function CompetitionListPage() {
         <Form
           form={form}
           layout="vertical"
-          initialValues={{ min_team_size: 1, max_team_size: 3 }}
+          initialValues={{ min_team_size: 1, max_team_size: 3, require_school_review: true }}
           onFinish={(values) => createComp.mutate(values)}
         >
           <Form.Item
@@ -190,12 +400,12 @@ export default function CompetitionListPage() {
             label="赛事名称"
             rules={[{ required: true, message: '请输入赛事名称' }]}
           >
-            <Input placeholder="例如：2026 全国大学生数学建模校内选拔赛" />
+            <Input placeholder="例如：2026 全国大学生数学建模校际选拔赛" />
           </Form.Item>
           <Row gutter={12}>
             <Col span={12}>
               <Form.Item name="edition" label="届次">
-                <Input placeholder="例如：2026 春季赛" />
+                <Input placeholder="例如：2026 秋季赛 · 72h" />
               </Form.Item>
             </Col>
             <Col span={12}>
@@ -205,17 +415,27 @@ export default function CompetitionListPage() {
             </Col>
           </Row>
           <Form.Item name="description" label="赛事简介">
-            <Input.TextArea rows={3} placeholder="赛事说明、参赛要求等" />
+            <Input.TextArea rows={3} placeholder="赛事说明、命题范围与提交要求等" />
           </Form.Item>
-          <Row gutter={12}>
-            <Col span={12}>
+          <Row gutter={12} align="middle">
+            <Col span={8}>
               <Form.Item name="min_team_size" label="最少队员数">
                 <InputNumber min={1} max={10} style={{ width: '100%' }} />
               </Form.Item>
             </Col>
-            <Col span={12}>
+            <Col span={8}>
               <Form.Item name="max_team_size" label="最多队员数">
                 <InputNumber min={1} max={10} style={{ width: '100%' }} />
+              </Form.Item>
+            </Col>
+            <Col span={8}>
+              <Form.Item
+                name="require_school_review"
+                label="提交前学校审核"
+                valuePropName="checked"
+                tooltip="开启后，学生正式提交论文前须先经过本校教师/审核员脱敏与格式审核通过"
+              >
+                <Switch checkedChildren="开启" unCheckedChildren="关闭" />
               </Form.Item>
             </Col>
           </Row>

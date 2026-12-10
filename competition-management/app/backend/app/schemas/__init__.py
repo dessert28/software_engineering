@@ -12,6 +12,7 @@ from app.core.constants import (
     EnrollmentStatus,
     ReviewTaskStatus,
     Role,
+    SchoolReviewStatus,
     SubmissionStatus,
     TeamMemberRole,
 )
@@ -76,6 +77,7 @@ class CompetitionCreate(BaseModel):
     description: str | None = None
     min_team_size: int = Field(default=1, ge=1, le=10)
     max_team_size: int = Field(default=3, ge=1, le=10)
+    require_school_review: bool = False
     registration_opens_at: datetime | None = None
     registration_closes_at: datetime | None = None
     submission_opens_at: datetime | None = None
@@ -115,6 +117,7 @@ class CompetitionUpdate(BaseModel):
     description: str | None = None
     min_team_size: int | None = Field(default=None, ge=1, le=10)
     max_team_size: int | None = Field(default=None, ge=1, le=10)
+    require_school_review: bool | None = None
     registration_opens_at: datetime | None = None
     registration_closes_at: datetime | None = None
     submission_opens_at: datetime | None = None
@@ -132,6 +135,7 @@ class CompetitionOut(ORMModel):
     state: CompetitionState
     min_team_size: int
     max_team_size: int
+    require_school_review: bool = False
     registration_opens_at: datetime | None
     registration_closes_at: datetime | None
     submission_opens_at: datetime | None
@@ -272,6 +276,7 @@ class VersionOut(ORMModel):
     created_at: datetime
     file_name: str | None = None
     file_size: int | None = None
+    md5: str | None = None
 
 
 class SubmissionOut(ORMModel):
@@ -280,6 +285,12 @@ class SubmissionOut(ORMModel):
     status: SubmissionStatus
     current_version_id: str | None
     submitted_at: datetime | None
+    school_review_status: SchoolReviewStatus = SchoolReviewStatus.NOT_SUBMITTED
+    school_reviewed_version_id: str | None = None
+    school_review_comment: str | None = None
+    school_reviewed_by: str | None = None
+    school_reviewed_at: datetime | None = None
+    school_review_requested_at: datetime | None = None
     versions: list[VersionOut] = []
 
 
@@ -290,8 +301,40 @@ class AdminSubmissionItem(BaseModel):
     team_name: str
     team_school: str | None = None
     status: SubmissionStatus
+    school_review_status: SchoolReviewStatus = SchoolReviewStatus.NOT_SUBMITTED
+    school_review_comment: str | None = None
     version_count: int
     submitted_at: datetime | None = None
+
+
+class SchoolReviewDecision(BaseModel):
+    status: Literal["APPROVED", "REJECTED"]
+    comment: str | None = Field(default=None, max_length=1000)
+
+
+class SchoolReviewQueueItem(BaseModel):
+    submission_id: str
+    enrollment_id: str
+    competition_id: str
+    competition_title: str
+    competition_state: str
+    require_school_review: bool
+    submission_closes_at: datetime | None = None
+    team_id: str
+    team_name: str
+    team_school: str | None = None
+    status: SubmissionStatus
+    school_review_status: SchoolReviewStatus
+    school_review_comment: str | None = None
+    school_review_requested_at: datetime | None = None
+    school_reviewed_at: datetime | None = None
+    school_reviewed_by_name: str | None = None
+    current_version_id: str | None = None
+    current_version_no: int | None = None
+    current_file_name: str | None = None
+    current_file_size: int | None = None
+    current_md5: str | None = None
+    version_count: int = 0
 
 
 # ───────────────────────── 评审 ─────────────────────────

@@ -9,7 +9,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import settings
-from app.db.session import Base, SessionLocal, engine
+from app.db.session import Base, SessionLocal, engine, ensure_sqlite_columns
 from app.routers import ai_assessments as ai_assessments_router
 from app.routers import appeals as appeals_router
 from app.routers import audit as audit_router
@@ -34,6 +34,7 @@ async def lifespan(_app: FastAPI):
     # 建表。生产环境改 Alembic 迁移，初版用 create_all 快速起步。
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(ensure_sqlite_columns)
 
     if settings.seed_on_startup:
         from app.db.seed import seed_if_empty

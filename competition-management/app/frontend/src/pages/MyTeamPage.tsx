@@ -18,6 +18,7 @@ import {
 } from 'antd'
 
 import { api, type Competition, type Submission, type Team } from '../api/client'
+import CountdownBadge from '../components/CountdownBadge'
 import SubmissionModal from '../components/SubmissionModal'
 import { ENROLLMENT_LABEL, stateColor, stateLabel } from '../lib/labels'
 
@@ -35,6 +36,7 @@ export default function MyTeamPage() {
     submission: Submission
     competitionState?: string
     submissionClosesAt?: string | null
+    requireSchoolReview?: boolean
   } | null>(null)
   const [memberModalTeam, setMemberModalTeam] = useState<Team | null>(null)
   const [memberForm] = Form.useForm<{
@@ -107,6 +109,7 @@ export default function MyTeamPage() {
         submission: sub,
         competitionState: vars.comp?.state,
         submissionClosesAt: vars.comp?.submission_closes_at,
+        requireSchoolReview: vars.comp?.require_school_review,
       })
       void qc.invalidateQueries({ queryKey: ['enrollments'] })
     },
@@ -143,9 +146,16 @@ export default function MyTeamPage() {
         return (
           <Card
             key={t.id}
-            title={t.name}
+            className="mmcm-card"
+            title={
+              <Space wrap>
+                <span>{t.name}</span>
+                {comp?.require_school_review && <Tag color="cyan">需提交前学校审核</Tag>}
+              </Space>
+            }
             extra={
-              <Space>
+              <Space wrap>
+                {comp && <CountdownBadge submissionClosesAt={comp.submission_closes_at} state={comp.state} />}
                 {comp && <Tag color={stateColor(comp.state)}>{stateLabel(comp.state)}</Tag>}
                 <Link to={`/competitions/${t.competition_id}`}>进入赛事</Link>
               </Space>
@@ -325,6 +335,7 @@ export default function MyTeamPage() {
         submission={uploadCtx?.submission ?? null}
         competitionState={uploadCtx?.competitionState}
         submissionClosesAt={uploadCtx?.submissionClosesAt}
+        requireSchoolReview={uploadCtx?.requireSchoolReview}
         onClose={() => setUploadCtx(null)}
       />
     </Space>

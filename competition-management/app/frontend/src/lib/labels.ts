@@ -51,6 +51,20 @@ export const SUBMISSION_LABEL: Record<string, string> = {
   LOCKED: '已锁定',
 }
 
+export const SCHOOL_REVIEW_LABEL: Record<string, string> = {
+  NOT_SUBMITTED: '未提交校审',
+  PENDING: '待学校审核',
+  APPROVED: '校审通过',
+  REJECTED: '校审退回',
+}
+
+export const SCHOOL_REVIEW_COLOR: Record<string, string> = {
+  NOT_SUBMITTED: 'default',
+  PENDING: 'processing',
+  APPROVED: 'success',
+  REJECTED: 'error',
+}
+
 export const TASK_LABEL: Record<string, string> = {
   ASSIGNED: '待评审',
   IN_PROGRESS: '评审中',

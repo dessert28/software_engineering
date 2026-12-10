@@ -40,9 +40,12 @@ import {
   type Submission,
 } from '../api/client'
 import { useAuth } from '../components/AuthContext'
+import CountdownBadge from '../components/CountdownBadge'
 import SubmissionModal from '../components/SubmissionModal'
 import {
   ENROLLMENT_LABEL,
+  SCHOOL_REVIEW_COLOR,
+  SCHOOL_REVIEW_LABEL,
   SUBMISSION_LABEL,
   TASK_LABEL,
   formatBytes,
@@ -102,6 +105,7 @@ interface EditCompetitionFormValues {
   description?: string
   min_team_size?: number
   max_team_size?: number
+  require_school_review?: boolean
   registration_opens_at?: Dayjs | null
   registration_closes_at?: Dayjs | null
   submission_opens_at?: Dayjs | null
@@ -210,6 +214,7 @@ export default function CompetitionDetailPage() {
         description: v.description?.trim() || null,
         min_team_size: v.min_team_size,
         max_team_size: v.max_team_size,
+        require_school_review: v.require_school_review,
         registration_opens_at: v.registration_opens_at
           ? v.registration_opens_at.toISOString()
           : null,
@@ -419,6 +424,7 @@ export default function CompetitionDetailPage() {
       description: c.description ?? undefined,
       min_team_size: c.min_team_size,
       max_team_size: c.max_team_size,
+      require_school_review: c.require_school_review,
       registration_opens_at: c.registration_opens_at ? dayjs(c.registration_opens_at) : null,
       registration_closes_at: c.registration_closes_at ? dayjs(c.registration_closes_at) : null,
       submission_opens_at: c.submission_opens_at ? dayjs(c.submission_opens_at) : null,
@@ -464,6 +470,14 @@ export default function CompetitionDetailPage() {
         <Tag color={s === 'SUBMITTED' ? 'success' : s === 'LOCKED' ? 'default' : 'warning'}>
           {SUBMISSION_LABEL[s] ?? s}
         </Tag>
+      ),
+    },
+    {
+      title: '学校审核',
+      dataIndex: 'school_review_status',
+      width: 120,
+      render: (s: string) => (
+        <Tag color={SCHOOL_REVIEW_COLOR[s] ?? 'default'}>{SCHOOL_REVIEW_LABEL[s] ?? s}</Tag>
       ),
     },
     {
@@ -537,34 +551,49 @@ export default function CompetitionDetailPage() {
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
-      <Card>
-        <Space direction="vertical" size={12} style={{ width: '100%' }}>
-          <Space style={{ width: '100%', justifyContent: 'space-between' }} wrap>
-            <Space align="center" wrap>
-              <Typography.Title level={4} style={{ margin: 0 }}>
+      <div className="mmcm-hero-banner mmcm-grid-bg">
+        <Space direction="vertical" size={10} style={{ width: '100%' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
+            <Space direction="vertical" size={6}>
+              <Space wrap size={8}>
+                <Tag color={stateColor(c.state)}>{stateLabel(c.state)}</Tag>
+                {c.require_school_review && <Tag color="cyan">提交前学校审核已开启</Tag>}
+                {c.edition && <span className="mmcm-hero-chip">{c.edition}</span>}
+                {c.organizer && <span className="mmcm-hero-chip">{c.organizer}</span>}
+              </Space>
+              <Typography.Title level={3} style={{ margin: 0, color: '#ffffff' }}>
                 {c.title}
               </Typography.Title>
-              <Tag color={stateColor(c.state)}>{stateLabel(c.state)}</Tag>
             </Space>
-            {isAdmin && (
-              <Button disabled={isArchived} onClick={openEditCompetitionModal}>
-                编辑赛事
-              </Button>
-            )}
-          </Space>
-
+            <Space wrap>
+              <CountdownBadge
+                submissionClosesAt={c.submission_closes_at}
+                state={c.state}
+                variant="banner"
+              />
+              {isAdmin && (
+                <Button disabled={isArchived} onClick={openEditCompetitionModal}>
+                  编辑赛事
+                </Button>
+              )}
+            </Space>
+          </div>
           {c.description && (
-            <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
+            <Typography.Paragraph style={{ marginBottom: 0, color: '#cbd5e1', maxWidth: 920 }}>
               {c.description}
             </Typography.Paragraph>
           )}
+        </Space>
+      </div>
 
+      <Card className="mmcm-card">
+        <Space direction="vertical" size={14} style={{ width: '100%' }}>
           <div style={{ overflowX: 'auto', paddingBottom: 4 }}>
             <Steps
               size="small"
               current={stepIndex < 0 ? 0 : stepIndex}
               items={MAIN_LINE.map((s) => ({ title: stateLabel(s) }))}
-              style={{ marginTop: 8, minWidth: 1080 }}
+              style={{ marginTop: 4, minWidth: 1080 }}
             />
           </div>
 
@@ -1037,6 +1066,13 @@ export default function CompetitionDetailPage() {
             <Form.Item name="max_team_size" label="最多人数">
               <InputNumber min={1} max={10} />
             </Form.Item>
+            <Form.Item
+              name="require_school_review"
+              label="提交前学校审核"
+              valuePropName="checked"
+            >
+              <Switch checkedChildren="开启" unCheckedChildren="关闭" />
+            </Form.Item>
           </Space>
           <Space style={{ width: '100%' }} size={12} wrap>
             <Form.Item name="registration_opens_at" label="报名开始时间">
@@ -1297,6 +1333,7 @@ export default function CompetitionDetailPage() {
         submission={studentSubmission}
         competitionState={c.state}
         submissionClosesAt={c.submission_closes_at}
+        requireSchoolReview={c.require_school_review}
         onClose={() => setStudentSubmission(null)}
       />
     </Space>

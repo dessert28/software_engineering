@@ -4,17 +4,24 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
-from app.core.constants import AuditAction, Role, SubmissionStatus, TeamMemberRole
-from app.core.deps import get_current_user
+from app.core.constants import (
+    AuditAction,
+    Role,
+    SchoolReviewStatus,
+    SubmissionStatus,
+    TeamMemberRole,
+)
+from app.core.deps import get_current_user, require_roles
 from app.db.session import get_session
 from app.models import (
     BlobObject,
@@ -26,8 +33,9 @@ from app.models import (
     TeamMember,
     User,
 )
-from app.schemas import SubmissionOut, VersionOut
+from app.schemas import SchoolReviewDecision, SchoolReviewQueueItem, SubmissionOut, VersionOut
 from app.services import audit
+from app.services.notify import notify_users
 from app.services.rules import ensure_submittable, ensure_version_before_deadline, is_submission_open
 from app.services.storage import get_storage
 
@@ -60,6 +68,131 @@ async def _ensure_allowed(session: AsyncSession, submission: Submission, user: U
     ).scalar_one_or_none()
     if member is None or member.role_in_team == TeamMemberRole.ADVISOR.value:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "只有队伍成员可以操作该提交")
+
+
+async def _is_teacher_for_team(session: AsyncSession, user: User, team: Team) -> bool:
+    """判断教师是否为该队伍指导教师或同校审核教师。"""
+    if user.role != Role.TEACHER.value:
+        return False
+    if user.school and team.school and user.school == team.school:
+        return True
+    advisor = (
+        await session.execute(
+            select(TeamMember.id).where(
+                TeamMember.team_id == team.id,
+                TeamMember.user_id == user.id,
+                TeamMember.role_in_team == TeamMemberRole.ADVISOR.value,
+            )
+        )
+    ).scalar_one_or_none()
+    return advisor is not None
+
+
+# ───────────────────── 学校审核队列（需在 /{submission_id} 之前注册）─────────────────────
+@router.get(
+    "/school-review/queue",
+    response_model=list[SchoolReviewQueueItem],
+    summary="学校审核队列（教师/管理员）",
+)
+async def list_school_review_queue(
+    competition_id: str | None = Query(default=None),
+    school_review_status: SchoolReviewStatus | None = Query(default=None),
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(require_roles(Role.TEACHER, Role.ADMIN)),
+) -> list[SchoolReviewQueueItem]:
+    stmt = (
+        select(Submission, Enrollment, Team, Competition)
+        .join(Enrollment, Submission.enrollment_id == Enrollment.id)
+        .join(Team, Enrollment.team_id == Team.id)
+        .join(Competition, Enrollment.competition_id == Competition.id)
+        .options(selectinload(Submission.versions).selectinload(SubmissionVersion.blob))
+    )
+    if competition_id:
+        stmt = stmt.where(Competition.id == competition_id)
+    if school_review_status is not None:
+        stmt = stmt.where(Submission.school_review_status == school_review_status.value)
+
+    rows = (await session.execute(stmt)).all()
+
+    advised_team_ids: set[str] = set()
+    if user.role == Role.TEACHER.value:
+        advised_team_ids = set(
+            (
+                await session.execute(
+                    select(TeamMember.team_id).where(
+                        TeamMember.user_id == user.id,
+                        TeamMember.role_in_team == TeamMemberRole.ADVISOR.value,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+    reviewer_ids = {
+        sub.school_reviewed_by for sub, _, _, _ in rows if sub.school_reviewed_by
+    }
+    reviewer_names: dict[str, str] = {}
+    if reviewer_ids:
+        rev_rows = (
+            await session.execute(select(User.id, User.name).where(User.id.in_(reviewer_ids)))
+        ).all()
+        reviewer_names = {uid: uname for uid, uname in rev_rows}
+
+    items: list[SchoolReviewQueueItem] = []
+    for sub, enr, team, comp in rows:
+        if (
+            not comp.require_school_review
+            and sub.school_review_status == SchoolReviewStatus.NOT_SUBMITTED.value
+        ):
+            continue
+        if user.role == Role.TEACHER.value:
+            same_school = bool(user.school and team.school and user.school == team.school)
+            if not same_school and team.id not in advised_team_ids:
+                continue
+
+        cur_ver = next((v for v in sub.versions if v.id == sub.current_version_id), None)
+        if cur_ver is None and sub.versions:
+            cur_ver = sub.versions[-1]
+
+        items.append(
+            SchoolReviewQueueItem(
+                submission_id=sub.id,
+                enrollment_id=enr.id,
+                competition_id=comp.id,
+                competition_title=comp.title,
+                competition_state=comp.state,
+                require_school_review=comp.require_school_review,
+                submission_closes_at=comp.submission_closes_at,
+                team_id=team.id,
+                team_name=team.name,
+                team_school=team.school,
+                status=sub.status,
+                school_review_status=sub.school_review_status,
+                school_review_comment=sub.school_review_comment,
+                school_review_requested_at=sub.school_review_requested_at,
+                school_reviewed_at=sub.school_reviewed_at,
+                school_reviewed_by_name=(
+                    reviewer_names.get(sub.school_reviewed_by)
+                    if sub.school_reviewed_by
+                    else None
+                ),
+                current_version_id=cur_ver.id if cur_ver else None,
+                current_version_no=cur_ver.version_no if cur_ver else None,
+                current_file_name=cur_ver.file_name if cur_ver else None,
+                current_file_size=cur_ver.file_size if cur_ver else None,
+                current_md5=cur_ver.md5 if cur_ver else None,
+                version_count=len(sub.versions),
+            )
+        )
+
+    def _sort_key(it: SchoolReviewQueueItem) -> tuple[int, float]:
+        prio = 0 if it.school_review_status == SchoolReviewStatus.PENDING else 1
+        ts = (it.school_review_requested_at or it.school_reviewed_at)
+        return (prio, -(ts.timestamp() if ts else 0.0))
+
+    items.sort(key=_sort_key)
+    return items
 
 
 # ───────────────────── 创建 / 读取 ─────────────────────
@@ -200,6 +333,11 @@ async def upload_version(
     await session.refresh(version, ["blob"])
 
     sub.current_version_id = version.id
+    # 防篡改：一旦上传新版本，旧版本的学校审核结论自动失效，必须重新送校审
+    if sub.school_review_status != SchoolReviewStatus.NOT_SUBMITTED.value:
+        sub.school_review_status = SchoolReviewStatus.NOT_SUBMITTED.value
+        sub.school_reviewed_version_id = None
+        sub.school_review_requested_at = None
 
     await audit.record(
         session,
@@ -237,7 +375,11 @@ async def download_version(
             )
         ).scalar_one_or_none()
         if member is None:
-            raise HTTPException(status.HTTP_403_FORBIDDEN, "只有队伍成员或管理员可以下载该作品")
+            team = await session.get(Team, enr.team_id)
+            if team is None or not await _is_teacher_for_team(session, user, team):
+                raise HTTPException(
+                    status.HTTP_403_FORBIDDEN, "只有队伍成员、本校审核教师或管理员可以下载该作品"
+                )
 
     version = (
         await session.execute(
@@ -265,6 +407,191 @@ async def download_version(
     )
 
 
+# ───────────────────── 学校审核（提交前脱敏与格式初审）─────────────────────
+@router.post(
+    "/{submission_id}/request-school-review",
+    response_model=SubmissionOut,
+    summary="申请学校审核（学生提交前必经校审）",
+)
+async def request_school_review(
+    submission_id: str,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> SubmissionOut:
+    sub = await _load_submission(session, submission_id)
+    await _ensure_allowed(session, sub, user)
+
+    enr = await session.get(Enrollment, sub.enrollment_id)
+    assert enr is not None
+    comp = await session.get(Competition, enr.competition_id)
+    assert comp is not None
+    team = await session.get(Team, enr.team_id)
+    assert team is not None
+
+    if not is_submission_open(comp):
+        raise HTTPException(status.HTTP_409_CONFLICT, "当前不在提交时间窗内，无法申请学校审核")
+    if not sub.current_version_id:
+        raise HTTPException(status.HTTP_409_CONFLICT, "请先上传论文版本后再提交学校审核")
+    if sub.status in (SubmissionStatus.SUBMITTED.value, SubmissionStatus.LOCKED.value):
+        raise HTTPException(status.HTTP_409_CONFLICT, "作品已正式提交，无需再次学校审核")
+    if (
+        sub.school_review_status == SchoolReviewStatus.PENDING.value
+        and sub.school_reviewed_version_id == sub.current_version_id
+    ):
+        raise HTTPException(status.HTTP_409_CONFLICT, "当前版本已提交学校审核，请等待审核结果")
+
+    before = {
+        "school_review_status": sub.school_review_status,
+        "school_reviewed_version_id": sub.school_reviewed_version_id,
+    }
+    sub.school_review_status = SchoolReviewStatus.PENDING.value
+    sub.school_reviewed_version_id = sub.current_version_id
+    sub.school_review_requested_at = datetime.now(UTC)
+    sub.school_review_comment = None
+
+    await audit.record(
+        session,
+        action=AuditAction.SCHOOL_REVIEW,
+        object_type="Submission",
+        object_id=sub.id,
+        actor=user,
+        before=before,
+        after={
+            "school_review_status": sub.school_review_status,
+            "version_id": sub.current_version_id,
+        },
+        reason="提交学校审核",
+    )
+
+    advisor_ids = (
+        await session.execute(
+            select(TeamMember.user_id).where(
+                TeamMember.team_id == team.id,
+                TeamMember.role_in_team == TeamMemberRole.ADVISOR.value,
+            )
+        )
+    ).scalars().all()
+    school_teacher_ids: list[str] = []
+    if team.school:
+        school_teacher_ids = list(
+            (
+                await session.execute(
+                    select(User.id).where(
+                        User.role == Role.TEACHER.value,
+                        User.school == team.school,
+                        User.is_active.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+    recipients = list(advisor_ids) + school_teacher_ids
+    if not recipients:
+        recipients = list(
+            (
+                await session.execute(
+                    select(User.id).where(User.role == Role.ADMIN.value, User.is_active.is_(True))
+                )
+            )
+            .scalars()
+            .all()
+        )
+    await notify_users(
+        session,
+        recipient_ids=recipients,
+        competition_id=comp.id,
+        title=f"待学校审核：{team.name}（{comp.title}）",
+        body=(
+            f"队伍「{team.name}」（{team.school or '未填学校'}）已上传论文并提交学校审核，"
+            "请前往「学校审核」工作台核对格式与匿名脱敏情况。"
+        ),
+    )
+    await session.flush()
+    return SubmissionOut.model_validate(await _load_submission(session, submission_id))
+
+
+@router.post(
+    "/{submission_id}/school-review",
+    response_model=SubmissionOut,
+    summary="完成学校审核（本校教师/管理员通过或退回）",
+)
+async def decide_school_review(
+    submission_id: str,
+    payload: SchoolReviewDecision,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(require_roles(Role.TEACHER, Role.ADMIN)),
+) -> SubmissionOut:
+    sub = await _load_submission(session, submission_id)
+    enr = await session.get(Enrollment, sub.enrollment_id)
+    assert enr is not None
+    comp = await session.get(Competition, enr.competition_id)
+    assert comp is not None
+    team = await session.get(Team, enr.team_id)
+    assert team is not None
+
+    if user.role != Role.ADMIN.value and not await _is_teacher_for_team(session, user, team):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "只能审核本校或本人指导队伍的作品")
+
+    if sub.status in (SubmissionStatus.SUBMITTED.value, SubmissionStatus.LOCKED.value):
+        raise HTTPException(status.HTTP_409_CONFLICT, "作品已正式提交，不能变更学校审核状态")
+    if not sub.current_version_id:
+        raise HTTPException(status.HTTP_409_CONFLICT, "该作品尚未上传任何版本")
+    if sub.school_review_status != SchoolReviewStatus.PENDING.value:
+        raise HTTPException(status.HTTP_409_CONFLICT, "该作品当前不处于待学校审核状态")
+
+    comment = (payload.comment or "").strip()
+    if payload.status == SchoolReviewStatus.REJECTED.value and len(comment) < 4:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, "退回学校审核必须填写至少 4 字的修改意见"
+        )
+
+    before = {"school_review_status": sub.school_review_status}
+    sub.school_review_status = payload.status
+    sub.school_review_comment = comment or None
+    sub.school_reviewed_by = user.id
+    sub.school_reviewed_at = datetime.now(UTC)
+    sub.school_reviewed_version_id = sub.current_version_id
+
+    await audit.record(
+        session,
+        action=AuditAction.SCHOOL_REVIEW,
+        object_type="Submission",
+        object_id=sub.id,
+        actor=user,
+        before=before,
+        after={
+            "school_review_status": sub.school_review_status,
+            "version_id": sub.current_version_id,
+        },
+        reason=comment or payload.status,
+    )
+
+    student_ids = (
+        await session.execute(
+            select(TeamMember.user_id).where(
+                TeamMember.team_id == team.id,
+                TeamMember.role_in_team.in_(
+                    [TeamMemberRole.CAPTAIN.value, TeamMemberRole.MEMBER.value]
+                ),
+            )
+        )
+    ).scalars().all()
+    passed = payload.status == SchoolReviewStatus.APPROVED.value
+    await notify_users(
+        session,
+        recipient_ids=student_ids,
+        competition_id=comp.id,
+        title=f"学校审核{'通过' if passed else '退回'}：{comp.title}",
+        body=(
+            f"队伍「{team.name}」的学校审核结果：{'已通过，可前往正式提交作品' if passed else '被退回修改'}。"
+            + (f" 审核意见：{comment}" if comment else "")
+        ),
+    )
+    await session.flush()
+    return SubmissionOut.model_validate(await _load_submission(session, submission_id))
+
+
 # ───────────────────── 提交 / 撤回 ─────────────────────
 @router.post("/{submission_id}/submit", response_model=SubmissionOut, summary="正式提交（FR-011）")
 async def submit(
@@ -285,6 +612,14 @@ async def submit(
     if not sub.current_version_id:
         raise HTTPException(status.HTTP_409_CONFLICT, "尚未上传任何版本，无法提交")
     ensure_submittable(comp, sub)
+    if comp.require_school_review and (
+        sub.school_review_status != SchoolReviewStatus.APPROVED.value
+        or sub.school_reviewed_version_id != sub.current_version_id
+    ):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "该赛事要求正式提交前先通过学校审核，请先提交当前版本校审并等待本校教师/审核员通过",
+        )
 
     sub.status = SubmissionStatus.SUBMITTED.value
     sub.submitted_at = func.now()

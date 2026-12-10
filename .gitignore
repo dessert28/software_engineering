@@ -45,6 +45,7 @@ competition-management/experiments/*/qa/pages/
 
 # ── 构建/渲染产物 ─────────────────────────────────────────
 *.egg-info/
+*.tsbuildinfo
 .pnpm-store/
 
 # ── pip 安装残留（本机临时目录） ───────────────────────────

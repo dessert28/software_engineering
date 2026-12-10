@@ -16,6 +16,7 @@ import NotificationsPage from './pages/NotificationsPage'
 import ResultsPage from './pages/ResultsPage'
 import RegisterPage from './pages/RegisterPage'
 import ReviewOpsPage from './pages/ReviewOpsPage'
+import SchoolReviewPage from './pages/SchoolReviewPage'
 import StatisticsPage from './pages/StatisticsPage'
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
@@ -41,6 +42,7 @@ export default function AppRoutes() {
         <Route path="competitions" element={<CompetitionListPage />} />
         <Route path="competitions/:id" element={<CompetitionDetailPage />} />
         <Route path="my-team" element={<MyTeamPage />} />
+        <Route path="school-review" element={<SchoolReviewPage />} />
         <Route path="judge" element={<JudgeTasksPage />} />
         <Route path="results" element={<ResultsPage />} />
         <Route path="notifications" element={<NotificationsPage />} />

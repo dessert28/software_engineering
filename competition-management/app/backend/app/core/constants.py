@@ -73,6 +73,13 @@ class SubmissionStatus(StrEnum):
     LOCKED = "LOCKED"
 
 
+class SchoolReviewStatus(StrEnum):
+    NOT_SUBMITTED = "NOT_SUBMITTED"
+    PENDING = "PENDING"
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+
+
 class ReviewTaskStatus(StrEnum):
     ASSIGNED = "ASSIGNED"
     IN_PROGRESS = "IN_PROGRESS"
@@ -115,6 +122,7 @@ class AuditAction(StrEnum):
     AI_ASSESS = "AI_ASSESS"
     ESCALATE = "ESCALATE"
     REGISTER = "REGISTER"
+    SCHOOL_REVIEW = "SCHOOL_REVIEW"
 
 
 # ─────────────── P1/P2 新增状态枚举 ───────────────

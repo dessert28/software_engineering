@@ -34,6 +34,7 @@ from app.core.constants import (
     ReviewExceptionStatus,
     ReviewTaskStatus,
     RevisionStatus,
+    SchoolReviewStatus,
     ScoreAuthority,
     SubmissionStatus,
     TeamMemberRole,
@@ -99,6 +100,7 @@ class Competition(Base, TimestampMixin):
 
     max_team_size: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     min_team_size: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    require_school_review: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     rule_profile_id: Mapped[str | None] = mapped_column(ForeignKey("rule_profiles.id"))
     created_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
@@ -311,6 +313,16 @@ class Submission(Base, TimestampMixin):
     current_version_id: Mapped[str | None] = mapped_column(String(36))
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
+    # 提交前学校审核（校级初审与脱敏核查）
+    school_review_status: Mapped[str] = mapped_column(
+        String(24), default=SchoolReviewStatus.NOT_SUBMITTED.value, nullable=False, index=True
+    )
+    school_reviewed_version_id: Mapped[str | None] = mapped_column(String(36))
+    school_review_comment: Mapped[str | None] = mapped_column(Text)
+    school_reviewed_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    school_reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    school_review_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
     enrollment: Mapped["Enrollment"] = relationship(back_populates="submission")
     versions: Mapped[list["SubmissionVersion"]] = relationship(
         back_populates="submission", cascade="all, delete-orphan", order_by="SubmissionVersion.version_no"
@@ -360,6 +372,11 @@ class SubmissionVersion(Base, TimestampMixin):
     def file_size(self) -> int | None:
         b = self.__dict__.get("blob")
         return b.size_bytes if b is not None else None
+
+    @property
+    def md5(self) -> str | None:
+        b = self.__dict__.get("blob")
+        return b.md5 if b is not None else None
 
     # 六条强制唯一约束之一
     __table_args__ = (

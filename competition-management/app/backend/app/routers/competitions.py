@@ -651,6 +651,8 @@ async def list_competition_submissions(
             team_name=team.name,
             team_school=team.school,
             status=sub.status,
+            school_review_status=sub.school_review_status,
+            school_review_comment=sub.school_review_comment,
             version_count=len(sub.versions),
             submitted_at=sub.submitted_at,
         )

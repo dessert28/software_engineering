@@ -29,6 +29,7 @@ export interface Competition {
   submission_closes_at: string | null
   min_team_size: number
   max_team_size: number
+  require_school_review: boolean
   rule_profile_id: string | null
 }
 
@@ -39,6 +40,7 @@ export interface CompetitionPayload {
   description?: string | null
   min_team_size?: number
   max_team_size?: number
+  require_school_review?: boolean
   registration_opens_at?: string | null
   registration_closes_at?: string | null
   submission_opens_at?: string | null
@@ -83,6 +85,8 @@ export interface AdminSubmissionItem {
   team_name: string
   team_school: string | null
   status: string
+  school_review_status: string
+  school_review_comment: string | null
   version_count: number
   submitted_at: string | null
 }
@@ -120,6 +124,12 @@ export interface Submission {
   status: string
   current_version_id: string | null
   submitted_at: string | null
+  school_review_status: 'NOT_SUBMITTED' | 'PENDING' | 'APPROVED' | 'REJECTED'
+  school_reviewed_version_id: string | null
+  school_review_comment: string | null
+  school_reviewed_by: string | null
+  school_reviewed_at: string | null
+  school_review_requested_at: string | null
   versions: SubmissionVersion[]
 }
 
@@ -131,6 +141,32 @@ export interface SubmissionVersion {
   created_at: string
   file_name?: string | null
   file_size?: number | null
+  md5?: string | null
+}
+
+export interface SchoolReviewQueueItem {
+  submission_id: string
+  enrollment_id: string
+  competition_id: string
+  competition_title: string
+  competition_state: string
+  require_school_review: boolean
+  submission_closes_at: string | null
+  team_id: string
+  team_name: string
+  team_school: string | null
+  status: string
+  school_review_status: 'NOT_SUBMITTED' | 'PENDING' | 'APPROVED' | 'REJECTED'
+  school_review_comment: string | null
+  school_review_requested_at: string | null
+  school_reviewed_at: string | null
+  school_reviewed_by_name: string | null
+  current_version_id: string | null
+  current_version_no: number | null
+  current_file_name: string | null
+  current_file_size: number | null
+  current_md5: string | null
+  version_count: number
 }
 
 export interface ReviewTask {
@@ -688,6 +724,20 @@ export const api = {
     request<Submission>(`/submissions/${id}/submit`, { method: 'POST' }),
   withdrawSubmission: (id: string) =>
     request<Submission>(`/submissions/${id}/withdraw`, { method: 'POST' }),
+  requestSchoolReview: (id: string) =>
+    request<Submission>(`/submissions/${id}/request-school-review`, { method: 'POST' }),
+  schoolReview: (id: string, status: 'APPROVED' | 'REJECTED', comment?: string) =>
+    request<Submission>(`/submissions/${id}/school-review`, {
+      method: 'POST',
+      body: JSON.stringify({ status, comment }),
+    }),
+  schoolReviewQueue: (competitionId?: string, statusFilter?: string) => {
+    const params = new URLSearchParams()
+    if (competitionId) params.set('competition_id', competitionId)
+    if (statusFilter) params.set('school_review_status', statusFilter)
+    const qs = params.toString()
+    return request<SchoolReviewQueueItem[]>(`/submissions/school-review/queue${qs ? `?${qs}` : ''}`)
+  },
   competitionSubmissions: (cid: string) =>
     request<AdminSubmissionItem[]>(`/competitions/${cid}/submissions`),
 

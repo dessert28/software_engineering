@@ -18,6 +18,7 @@ from app.core.constants import (
     NotificationStatus,
     ReviewTaskStatus,
     Role,
+    SchoolReviewStatus,
     ScoreAuthority,
     SubmissionStatus,
     TeamMemberRole,
@@ -49,6 +50,8 @@ DEFAULT_PASSWORD = "Passw0rd!"
 DEMO_RUNNING_COMPETITION_TITLE = "2026 数学建模实战演示赛（竞赛进行中）"
 
 DEMO_REVIEW_COMPETITION_TITLE = "2026 数学建模校赛评审演示（AI 已分级）"
+
+DEMO_SCHOOL_REVIEW_COMPETITION_TITLE = "2026 全国大学生数学建模校际选拔赛（含学校审核）"
 
 SEED_USERS = [
     ("admin@example.edu", "赛事管理员", Role.ADMIN, "浙江树人学院"),
@@ -276,6 +279,190 @@ async def seed_demo_running_competition(session: AsyncSession) -> bool:
             reviewed_at=now,
         )
     )
+    await session.flush()
+    return True
+
+
+async def seed_demo_school_review_competition(session: AsyncSession) -> bool:
+    """幂等写入一场开启「提交前学校审核」的 72h 赛期演示赛，含 1 份待校审论文。"""
+    exists = (
+        await session.execute(
+            select(Competition).where(Competition.title == DEMO_SCHOOL_REVIEW_COMPETITION_TITLE)
+        )
+    ).scalar_one_or_none()
+    if exists is not None:
+        return False
+
+    rule = (
+        await session.execute(select(RuleProfile).order_by(RuleProfile.created_at))
+    ).scalars().first()
+    users_by_email = {
+        u.email: u
+        for u in (
+            await session.execute(
+                select(User).where(
+                    User.email.in_(
+                        [
+                            "admin@example.edu",
+                            "teacher@example.edu",
+                            "captain@example.edu",
+                            "member@example.edu",
+                        ]
+                    )
+                )
+            )
+        )
+        .scalars()
+        .all()
+    }
+    admin = users_by_email.get("admin@example.edu")
+    teacher = users_by_email.get("teacher@example.edu")
+    captain = users_by_email.get("captain@example.edu")
+    member = users_by_email.get("member@example.edu")
+    admin_id = admin.id if admin else None
+
+    now = datetime.now(UTC)
+    comp = Competition(
+        title=DEMO_SCHOOL_REVIEW_COMPETITION_TITLE,
+        edition="2026 校际联考 · 72h 集中赛期",
+        organizer="浙江树人学院数理建模竞赛组委会",
+        description=(
+            "面向校内与省内兄弟高校开放的 72 小时集中数学建模选拔赛。"
+            "赛题强调「匿名盲审 + 名额比例划线 + 边界复审」全链条规范，"
+            "所有参赛队在正式提交锁窗前须先经过本校指导教师/校审员完成脱敏与格式审核。"
+        ),
+        state=CompetitionState.SUBMISSION_OPEN.value,
+        registration_opens_at=now - timedelta(days=10),
+        registration_closes_at=now - timedelta(days=3),
+        submission_opens_at=now - timedelta(hours=16),
+        submission_closes_at=now + timedelta(hours=56),
+        min_team_size=1,
+        max_team_size=3,
+        require_school_review=True,
+        rule_profile_id=rule.id if rule else None,
+        created_by=admin_id,
+    )
+    session.add(comp)
+    await session.flush()
+
+    prob_a = ProblemSet(
+        competition_id=comp.id,
+        code="A",
+        title="城市新能源汽车充电网络时空调度与排队优化",
+        statement=(
+            "针对早晚高峰城市快充站排队拥堵与电网负荷峰谷差问题，结合行程链与电网分时电价，"
+            "构建随机用户均衡与多目标动态定价调度模型。"
+        ),
+        is_published=True,
+    )
+    prob_b = ProblemSet(
+        competition_id=comp.id,
+        code="B",
+        title="复杂山地光伏电站微气候发电功率短期预测建模",
+        statement=(
+            "基于山地气象站时序观测与卫星云图特征，建立融合物理辐照衰减机理与机器学习残差修正的"
+            "短期光伏出力区间预测模型。"
+        ),
+        is_published=True,
+    )
+    session.add_all([prob_a, prob_b])
+    await session.flush()
+
+    await _attach_demo_file(
+        session,
+        problem=prob_a,
+        display_name="A题_新能源汽车充电站负荷数据集.csv",
+        content=(
+            "station_id,fast_piles,peak_queue_min,tariff_yuan\n"
+            "ST01,16,38,1.45\n"
+            "ST02,12,52,1.38\n"
+            "ST03,24,19,1.52\n"
+        ).encode("utf-8"),
+        mime_type="text/csv",
+        uploaded_by=admin_id,
+    )
+    await _attach_demo_file(
+        session,
+        problem=prob_b,
+        display_name="B题_山地光伏微气候观测说明.md",
+        content=(
+            "# B 题：山地光伏微气候发电预测\n\n"
+            "1. 给出云团遮挡突变下的辐照度降阶建模方案；\n"
+            "2. 量化 15 分钟步长置信区间覆盖率（PICP）与误差分布。\n"
+        ).encode("utf-8"),
+        mime_type="text/markdown",
+        uploaded_by=admin_id,
+    )
+
+    team = Team(
+        name="树人求索建模队",
+        school="浙江树人学院",
+        competition_id=comp.id,
+    )
+    session.add(team)
+    await session.flush()
+
+    for u, role_in_team in (
+        (captain, TeamMemberRole.CAPTAIN.value),
+        (member, TeamMemberRole.MEMBER.value),
+        (teacher, TeamMemberRole.ADVISOR.value),
+    ):
+        if u is not None:
+            session.add(
+                TeamMember(
+                    team_id=team.id,
+                    user_id=u.id,
+                    role_in_team=role_in_team,
+                )
+            )
+
+    enr = Enrollment(
+        competition_id=comp.id,
+        team_id=team.id,
+        status=EnrollmentStatus.APPROVED.value,
+        review_comment="校级选拔赛资格核验通过",
+        reviewed_by=admin_id,
+        reviewed_at=now - timedelta(days=2),
+    )
+    session.add(enr)
+    await session.flush()
+
+    sub = Submission(
+        enrollment_id=enr.id,
+        status=SubmissionStatus.DRAFT.value,
+    )
+    session.add(sub)
+    await session.flush()
+
+    blob = await _store_demo_blob(
+        session,
+        display_name="A题_新能源汽车充电调度模型_v1.md",
+        content=(
+            "# 城市新能源汽车充电网络时空协同调度模型\n\n"
+            "## 摘要\n"
+            "本文针对快充站排队拥堵与峰谷负荷失衡问题，建立基于时间窗约束与分时电价引导的"
+            "双层动态调度模型，并利用改进 NSGA-II 求解帕累托前沿。\n\n"
+            "## 1. 问题重述与模型假设\n"
+            "假设车主对排队等待成本与电价变化具有有限理性响应...\n\n"
+            "## 2. 灵敏度分析与误差检验\n"
+            "验证参数扰动 ±10% 下系统平均排队时长仍降低 23.4%。\n"
+        ).encode("utf-8"),
+        mime_type="text/markdown",
+    )
+    ver = SubmissionVersion(
+        submission_id=sub.id,
+        version_no=1,
+        blob_id=blob.id,
+        note="已完成全稿脱敏检查（无校名/姓名），提交学校初审",
+        uploaded_by=captain.id if captain else admin_id,
+    )
+    session.add(ver)
+    await session.flush()
+
+    sub.current_version_id = ver.id
+    sub.school_review_status = SchoolReviewStatus.PENDING.value
+    sub.school_reviewed_version_id = ver.id
+    sub.school_review_requested_at = now - timedelta(hours=1)
     await session.flush()
     return True
 
@@ -770,6 +957,9 @@ async def seed_if_empty(session: AsyncSession) -> dict[str, int]:
         created["competitions"] += 1
 
     if await seed_demo_review_competition(session):
+        created["competitions"] += 1
+
+    if await seed_demo_school_review_competition(session):
         created["competitions"] += 1
 
     await seed_demo_notifications(session)
