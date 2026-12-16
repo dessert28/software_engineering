@@ -12,6 +12,7 @@ from app.core.constants import (
 from app.models import ReviewTask, ScoreRecord
 from app.services.rules import (
     aggregate_scores,
+    aggregate_values,
     allowed_next_states,
     assign_ranks,
     compute_total,
@@ -123,6 +124,16 @@ class TestAggregation:
 
     def test_no_scores_yields_zero(self):
         assert aggregate_scores([], "MEAN") == 0.0
+
+    def test_out_of_range_values_rejected(self):
+        with pytest.raises(ValueError):
+            aggregate_values([-1, 80], "MEAN")
+        with pytest.raises(ValueError):
+            aggregate_values([101, 80], "MEAN")
+
+    def test_boundary_values_allowed(self):
+        assert aggregate_values([0, 100], "MEAN") == 50.0
+        assert aggregate_values([100], "MEAN") == 100.0
 
 
 class TestRanking:

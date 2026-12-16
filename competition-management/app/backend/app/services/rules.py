@@ -139,6 +139,8 @@ def aggregate_values(values: list[float], strategy: str = "MEAN") -> float:
     """把一组专家分汇总成一个最终分（调用方已排除 ADVISORY 并应用复核修订）。"""
     if not values:
         return 0.0
+    if any(v < 0 or v > 100 for v in values):
+        raise ValueError("score out of range: 0..100")
     if len(values) == 1:
         return round(values[0], 2)
     if strategy == "MEDIAN":
