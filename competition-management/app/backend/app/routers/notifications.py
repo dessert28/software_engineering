@@ -17,7 +17,11 @@ from app.core.constants import AuditAction, NotificationStatus, Role
 from app.core.deps import get_current_user, require_roles
 from app.db.session import get_session
 from app.models import Notification, User
-from app.services import audit, notification_delivery
+from app.services import audit
+from app.services.notification_dispatch import (
+    attempt_delivery,
+    release_due_notifications,
+)
 
 router = APIRouter(prefix="/notifications", tags=["通知"])
 
@@ -121,59 +125,6 @@ def _aware(dt: datetime) -> datetime:
     return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
-async def _attempt_delivery(session: AsyncSession, note: Notification) -> bool:
-    """尝试投递一条通知；外部通道失败时记录 FAILED 与 last_error，可重试。"""
-    now = datetime.now(UTC)
-    if note.channel == "IN_APP":
-        note.status = NotificationStatus.SENT.value
-        note.sent_at = note.sent_at or now
-        return True
-    to_email: str | None = None
-    if note.recipient_id:
-        user = await session.get(User, note.recipient_id)
-        to_email = user.email if user else None
-    note.attempts = int(note.attempts or 0) + 1
-    try:
-        await notification_delivery.send_external(
-            note.channel,
-            to_email=to_email,
-            title=note.title,
-            body=note.body,
-            meta={"notification_id": note.id, "competition_id": note.competition_id},
-        )
-        note.status = NotificationStatus.SENT.value
-        note.sent_at = now
-        note.last_error = None
-        return True
-    except notification_delivery.DeliveryError as exc:
-        note.status = NotificationStatus.FAILED.value
-        note.last_error = str(exc)[:500]
-        return False
-    except Exception as exc:  # 通道实现抛出的未预期异常同样降级为 FAILED
-        note.status = NotificationStatus.FAILED.value
-        note.last_error = f"投递异常：{exc}"[:500]
-        return False
-
-
-async def _release_due(session: AsyncSession) -> int:
-    """把到期的定时通知派发出去（惰性触发，无需后台进程）。"""
-    now = datetime.now(UTC)
-    rows = (
-        await session.execute(
-            select(Notification).where(
-                Notification.status == NotificationStatus.PENDING.value,
-                Notification.scheduled_at.is_not(None),
-                Notification.scheduled_at <= now,
-            )
-        )
-    ).scalars().all()
-    for note in rows:
-        await _attempt_delivery(session, note)
-    if rows:
-        await session.flush()
-    return len(rows)
-
-
 # ───────────────────── 发送 ─────────────────────
 @router.post("", response_model=list[NotificationOut], status_code=201, summary="发送通知（FR-005）")
 async def create_notification(
@@ -255,7 +206,7 @@ async def create_notification(
 
     if not is_scheduled and payload.channel != "IN_APP":
         for note in created:
-            await _attempt_delivery(session, note)
+            await attempt_delivery(session, note)
         await session.flush()
 
     await audit.record(
@@ -284,7 +235,7 @@ async def dispatch_due_notifications(
     session: AsyncSession = Depends(get_session),
     _admin: User = Depends(_admin),
 ) -> dict[str, int]:
-    dispatched = await _release_due(session)
+    dispatched = await release_due_notifications(session)
     return {"dispatched": dispatched}
 
 
@@ -306,7 +257,7 @@ async def retry_notification(
     if note.status != NotificationStatus.FAILED.value:
         raise HTTPException(status.HTTP_409_CONFLICT, "只有发送失败的外部通知可以重试")
     before = {"status": note.status, "attempts": note.attempts, "last_error": note.last_error}
-    await _attempt_delivery(session, note)
+    await attempt_delivery(session, note)
     await audit.record(
         session,
         action=AuditAction.NOTIFY,
@@ -344,7 +295,7 @@ async def mark_all_read(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> ReadAllOut:
-    await _release_due(session)
+    await release_due_notifications(session)
     stmt = _mine_stmt(user).where(Notification.status != NotificationStatus.READ.value)
     rows = (await session.execute(stmt)).scalars().all()
     now = datetime.now(UTC)
@@ -365,7 +316,7 @@ async def list_mine(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> list[NotificationOut]:
-    await _release_due(session)
+    await release_due_notifications(session)
     stmt = _mine_stmt(user)
     if unread_only:
         stmt = stmt.where(Notification.status != NotificationStatus.READ.value)
@@ -386,7 +337,7 @@ async def unread_count(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> UnreadCount:
-    await _release_due(session)
+    await release_due_notifications(session)
     stmt = select(func.count(Notification.id)).where(
         or_(
             Notification.recipient_id == user.id,
@@ -462,7 +413,7 @@ async def list_all(
     session: AsyncSession = Depends(get_session),
     _admin: User = Depends(_admin),
 ) -> list[NotificationOut]:
-    await _release_due(session)
+    await release_due_notifications(session)
     stmt = select(Notification).order_by(Notification.created_at.desc())
     if competition_id:
         stmt = stmt.where(Notification.competition_id == competition_id)

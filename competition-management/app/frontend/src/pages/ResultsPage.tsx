@@ -93,6 +93,27 @@ export default function ResultsPage() {
         </Tag>
       ),
     },
+    {
+      title: '专家评语',
+      dataIndex: 'comments',
+      width: 320,
+      render: (v?: string[]) =>
+        v && v.length ? (
+          <Space direction="vertical" size={4}>
+            {v.map((comment, idx) => (
+              <Typography.Paragraph
+                key={idx}
+                style={{ marginBottom: 0 }}
+                ellipsis={{ rows: 3, expandable: true }}
+              >
+                {comment}
+              </Typography.Paragraph>
+            ))}
+          </Space>
+        ) : (
+          '—'
+        ),
+    },
   ]
 
   return (

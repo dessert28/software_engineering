@@ -9,7 +9,7 @@
 
 | 检查 | 命令 | 结果 |
 |---|---|---|
-| 后端全量测试 | `.venv/Scripts/python.exe -m pytest -q` | **270 passed**, 2 warnings, 213.44s（26 个测试文件） |
+| 后端全量测试 | `.venv/Scripts/python.exe -m pytest -q` | **272 passed**, 2 warnings（28 个测试文件） |
 | 规则单测 | `.venv/Scripts/python.exe -m pytest tests/test_rules.py -q` | **27 passed**（含新增 PC-06 两项） |
 | 聚合边界 | `.venv/Scripts/python.exe -m pytest tests/test_rules.py::TestAggregation -q` | 9 passed（含越界 `ValueError` 与 0/100 边界） |
 | 查询预算 | `.venv/Scripts/python.exe -m pytest tests/test_results_query_budget.py -q` | **1 passed**（10 队 `SELECT`=10 ≤10；改前 38） |
@@ -39,6 +39,8 @@
 | TC-13 | PC-06 越界分值汇总 | 边界/异常 | `tests/test_rules.py::TestAggregation::test_out_of_range_values_rejected`、`test_boundary_values_allowed` | 通过 |
 | TC-14 | OP-01 10 队汇总 SELECT ≤10 | 性能回归 | `tests/test_results_query_budget.py::test_calculate_results_select_count_is_bounded` | 通过（38 → 10） |
 | TC-15 | OP-02 多 chunk + 各路由可访问 | 性能/冒烟 | `pnpm build` 输出 + `evidence/*.png`（登录、赛事列表/详情、AI 预评级、成绩、审计、专家任务、匿名评阅弹窗） | 通过 |
+| TC-16 | FR-021 已发布结果评语查看与权限边界 | 正常/越权 | `tests/test_results_comments.py::test_result_comments_available_only_after_publish_and_to_owner` | 通过 |
+| TC-17 | FR-005 到期定时通知自动派发 | 正常/边界 | `tests/test_notification_auto_dispatch.py::test_background_loop_dispatches_due_in_app_and_external` | 通过 |
 
 ---
 

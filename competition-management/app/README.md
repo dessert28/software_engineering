@@ -198,14 +198,14 @@ cd app\backend
 | 进度看板 | FR-016 | `GET /api/competitions/{id}/review-progress` |
 | 成绩汇总 | FR-019 | `POST /api/competitions/{id}/results/calculate` |
 | 结果发布 | FR-020 | `POST /api/competitions/{id}/results/publish` |
-| 结果查看 | FR-021 | `GET /api/competitions/{id}/results` |
+| 结果查看 | FR-021 | `GET /api/competitions/{id}/results`（已发布结果附带匿名专家评语，草稿不返回） |
 | 审计日志 | FR-024 | `GET /api/audit` + 各写操作自动留痕 |
 
 ### P1/P2 已补齐（本轮补全）
 
 | 功能 | FR | 说明 |
 |---|---|---|
-| 通知中心 + 定时发送 + 外部通道 | FR-005 | 一对一/按角色广播；`EMAIL` 走 SMTP、`WEBHOOK` 走可配置网关；`scheduled_at` 未来时间置 `PENDING`，到期由 `/notifications/dispatch` 或收件箱读取惰性派发；失败记录 `attempts/last_error` 并支持 `/notifications/{id}/retry` |
+| 通知中心 + 定时发送 + 外部通道 | FR-005 | 一对一/按角色广播；`EMAIL` 走 SMTP、`WEBHOOK` 走可配置网关；`scheduled_at` 未来时间置 `PENDING`，到期由 API 进程后台任务（`NOTIFICATION_DISPATCH_INTERVAL_SECONDS`，默认 15s）自动派发，并保留 `/notifications/dispatch` 与收件箱惰性触发；失败记录 `attempts/last_error` 并支持 `/notifications/{id}/retry` |
 | 文档解析与 OCR 队列 | FR-009 | 上传版本时提取纯文本/DOCX（zip+XML）/PDF（pypdf）正文并回写 `parse_status/parse_method/parsed_text`；扫描件或旧版 `.doc` 进入 `ocr_tasks` 并自动入队后台 OCR；管理员仍可人工回填/失败/重试 |
 | 真实 OCR 引擎 | FR-009 | 可切换 OCR 引擎：Windows 内置 OCR（`win_ocr`，PowerShell+WinRT 内存流识别 PDF/图片）、RapidOCR（`pip install -e ".[ocr]"`）、Tesseract、HTTP OCR 服务；`OCR_ENGINE=auto` 自动探测 |
 | 持久化后台任务队列 | — | `background_jobs` 表 + `services/jobs.py`（原子抢占、重试指数退避、最终失败回调、任务 API `/jobs`）与 `scripts/worker.py` 常驻 worker；上传扫描件/OCR 重试自动入队 `OCR_EXTRACT` 并在 worker 中回填版本正文 |
@@ -274,7 +274,7 @@ cd app\backend
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-当前 **270 个测试函数**（26 个测试文件），覆盖规则、全链路集成、匿名性对抗、契约回归、存储、AI 预评级、学校审核、申诉、通知、统计、导出、协作、账号/规则、文档解析/OCR、外部通知、分页搜索、Alembic 迁移、暂停/自动推进、公告可见性、成绩发布/申诉联动、令牌安全、队伍邀请/导师确认、导出恢复、后台任务队列与成绩汇总查询预算：
+当前 **272 个测试函数**（28 个测试文件），覆盖规则、全链路集成、匿名性对抗、契约回归、存储、AI 预评级、学校审核、申诉、通知、统计、导出、协作、账号/规则、文档解析/OCR、外部通知、分页搜索、Alembic 迁移、暂停/自动推进、公告可见性、成绩发布/申诉联动、令牌安全、队伍邀请/导师确认、导出恢复、后台任务队列、成绩汇总查询预算、结果评语权限与定时通知自动派发：
 
 | 文件 | 测什么 | 数量 |
 |---|---|---|
@@ -293,6 +293,8 @@ cd app\backend
 | `tests/test_teams_export_stats.py` | 邀请码加入/容量、导师确认绑定、ZIP 归档包、归档恢复副本、统计时间范围/分布 | 4 |
 | `tests/test_jobs_ocr.py` | 持久化队列成功/重试/任务 API、Windows 真实 OCR 后台识别回填、引擎禁用失败与重试恢复 | 3 |
 | `tests/test_results_query_budget.py` | 成绩汇总 SELECT 预算（OP-01：10 队 ≤10 条，改前 38 条） | 1 |
+| `tests/test_results_comments.py` | 已发布结果附带匿名专家评语；草稿/非本队不可见 | 1 |
+| `tests/test_notification_auto_dispatch.py` | 到期站内/外部通知由后台循环自动派发 | 1 |
 | 其余模块测试 | AI 预评级、学校审核、申诉、通知、统计、导出、协作、评审运营、演示闭环 | 116 |
 
 ### 后台任务 worker 与 OCR 引擎

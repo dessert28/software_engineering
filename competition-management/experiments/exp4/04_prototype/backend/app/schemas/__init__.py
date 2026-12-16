@@ -536,6 +536,8 @@ class ResultOut(ORMModel):
     award: str | None
     status: str
     review_count: int
+    # 已发布结果向授权用户展示的专家评语（不暴露专家身份）
+    comments: list[str] = []
 
 
 class CalculateResponse(BaseModel):

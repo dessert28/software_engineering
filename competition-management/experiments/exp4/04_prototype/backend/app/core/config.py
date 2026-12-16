@@ -58,6 +58,8 @@ class Settings(BaseSettings):
     smtp_timeout_seconds: float = 10.0
     notification_webhook_url: str = ""
     notification_webhook_timeout_seconds: float = 10.0
+    # 到期定时通知自动派发间隔（秒）；由 API 进程 lifespan 后台任务执行
+    notification_dispatch_interval_seconds: float = 15.0
 
     # ── OCR 引擎与后台任务队列 ─────────────────────────────
     # ocr_engine: auto | rapidocr | tesseract | http | disabled

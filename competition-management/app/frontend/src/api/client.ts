@@ -232,6 +232,7 @@ export interface ResultRow {
   award: string | null
   status: string
   review_count: number
+  comments?: string[]
 }
 
 export interface AuditRow {

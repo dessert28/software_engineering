@@ -29,6 +29,7 @@ from app.routers import statistics as statistics_router
 from app.routers import submissions as submissions_router
 from app.routers import teams as teams_router
 from app.routers import users as users_router
+from app.services.notification_dispatch import notification_dispatch_loop
 
 logger = logging.getLogger("mmcm")
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
@@ -55,10 +56,25 @@ async def lifespan(_app: FastAPI):
             await session.commit()
         logger.info("种子数据：%s", created)
 
+    # 到期定时通知由后台任务自动派发（FR-005），不依赖管理员手动触发或用户打开收件箱
+    dispatch_stop = asyncio.Event()
+    dispatch_task = asyncio.create_task(
+        notification_dispatch_loop(dispatch_stop),
+        name="mmcm-notification-dispatch",
+    )
+
     # 健康自检：确认表结构可用
     logger.info("应用启动完成，环境=%s", "debug" if settings.debug else "release")
-    yield
-    await engine.dispose()
+    try:
+        yield
+    finally:
+        dispatch_stop.set()
+        dispatch_task.cancel()
+        try:
+            await dispatch_task
+        except asyncio.CancelledError:
+            pass
+        await engine.dispose()
 
 
 app = FastAPI(

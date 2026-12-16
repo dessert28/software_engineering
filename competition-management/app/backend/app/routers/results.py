@@ -58,6 +58,58 @@ class ResultRevisionOut(BaseModel):
     results: list[dict[str, object]] = []
 
 
+async def _comments_by_team(
+    session: AsyncSession,
+    competition_id: str,
+    team_ids: list[str],
+) -> dict[str, list[str]]:
+    """取已提交评审任务中 HUMAN 评分的评语，按队伍归组；不返回专家身份。"""
+    if not team_ids:
+        return {}
+    rows = (
+        await session.execute(
+            select(Enrollment.team_id, ScoreRecord.comment)
+            .join(Submission, Submission.enrollment_id == Enrollment.id)
+            .join(ReviewTask, ReviewTask.submission_id == Submission.id)
+            .join(ScoreRecord, ScoreRecord.task_id == ReviewTask.id)
+            .where(
+                Enrollment.competition_id == competition_id,
+                Enrollment.team_id.in_(team_ids),
+                ReviewTask.competition_id == competition_id,
+                ReviewTask.status == ReviewTaskStatus.SUBMITTED.value,
+                ScoreRecord.authority != ScoreAuthority.ADVISORY.value,
+                ScoreRecord.comment.is_not(None),
+            )
+            .order_by(ScoreRecord.created_at)
+        )
+    ).all()
+    comments: dict[str, list[str]] = {}
+    for team_id, comment in rows:
+        text = (comment or "").strip()
+        if text:
+            comments.setdefault(team_id, []).append(text)
+    return comments
+
+
+async def _serialize_results(
+    session: AsyncSession,
+    competition_id: str,
+    rows: list[CompetitionResult],
+) -> list[ResultOut]:
+    """序列化结果；仅对已正式发布的记录附带匿名评语，草稿不暴露。"""
+    published_team_ids = [
+        r.team_id for r in rows if r.status == ResultStatus.PUBLISHED.value
+    ]
+    comments_by_team = await _comments_by_team(session, competition_id, published_team_ids)
+    out: list[ResultOut] = []
+    for row in rows:
+        item = ResultOut.model_validate(row)
+        if row.status == ResultStatus.PUBLISHED.value:
+            item.comments = comments_by_team.get(row.team_id, [])
+        out.append(item)
+    return out
+
+
 def _award_for(rank: int | None, total: int) -> str | None:
     """按名次比例划奖项：前 10% 一等奖，10%-25% 二等奖，25%-45% 三等奖。"""
     if rank is None or total == 0:
@@ -481,7 +533,7 @@ async def list_results(
         }
         rows = [r for r in rows if r.team_id in my_teams]
 
-    return [ResultOut.model_validate(r) for r in rows]
+    return await _serialize_results(session, competition_id, list(rows))
 
 
 @router.get(
@@ -501,4 +553,4 @@ async def list_all_results(
             .order_by(CompetitionResult.rank)
         )
     ).scalars().all()
-    return [ResultOut.model_validate(r) for r in rows]
+    return await _serialize_results(session, competition_id, list(rows))
