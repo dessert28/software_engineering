@@ -18,7 +18,7 @@
 | 留痕齐全 | ✅ 通过 | 关键写操作统一写审计；审计仅管理员可读；汇总修订快照可追溯 |
 | 过程交付物齐全 | ✅ 通过 | README、01～11、03_prompts（P-01～P-08、P1-01～P1-04、OP-01/02）、04_prototype、evidence、demo.mp4、报告 docx 均存在 |
 | 源码快照一致 | ✅ 通过 | `04_prototype/` 与 `app/` 对应目录 `diff -r` 一致（忽略缓存/数据） |
-| 测试与构建 | ✅ 通过 | 后端 272 passed；前端 `tsc --noEmit` 0 错误、`pnpm build` 成功 |
+| 测试与构建 | ✅ 通过 | 后端 277 passed；前端 `tsc --noEmit` 0 错误、`pnpm build` 成功 |
 | 优化对比真实 | ✅ 通过 | OP-01 SELECT 38 → 10；OP-02 主入口 1,587,847 → 836,513 B（`09_ai_optimize.md`） |
 | 报告与视频 | ✅ 通过 | 报告由课程模板生成且无占位文本；`demo.mp4` 为 1280×720、时长 90～180 秒 |
 | Git 版本与标签 | ✅ 通过 | `baseline/v1/v2/v3/final` 标签齐全；最终提交 `docs: 完成实验四五交付物与报告` |

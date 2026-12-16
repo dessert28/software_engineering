@@ -170,11 +170,13 @@ export default function AppLayout() {
         label: <Link to="/review-ops">评审运营台</Link>,
       })
     }
-    reviewChildren.push({
-      key: '/results',
-      icon: <TrophyOutlined />,
-      label: <Link to="/results">成绩与划线</Link>,
-    })
+    if (hasRole('CAPTAIN', 'MEMBER', 'TEACHER', 'ADMIN')) {
+      reviewChildren.push({
+        key: '/results',
+        icon: <TrophyOutlined />,
+        label: <Link to="/results">成绩与划线</Link>,
+      })
+    }
     if (hasRole('CAPTAIN', 'TEACHER', 'ADMIN')) {
       reviewChildren.push({
         key: '/appeals',

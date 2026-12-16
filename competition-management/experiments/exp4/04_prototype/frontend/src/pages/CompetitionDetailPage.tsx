@@ -118,8 +118,9 @@ interface EditCompetitionFormValues {
 
 export default function CompetitionDetailPage() {
   const { id = '' } = useParams()
-  const { hasRole } = useAuth()
+  const { hasRole, user } = useAuth()
   const isAdmin = hasRole('ADMIN')
+  const isStudent = hasRole('CAPTAIN', 'MEMBER')
   const { message, modal } = App.useApp()
   const qc = useQueryClient()
 
@@ -187,6 +188,11 @@ export default function CompetitionDetailPage() {
     queryKey: ['enrollments', id],
     queryFn: () => api.enrollments(id),
     enabled: !!id,
+  })
+  const myTeams = useQuery({
+    queryKey: ['my-teams'],
+    queryFn: api.myTeams,
+    enabled: isStudent,
   })
 
   const showReviewAssignment =
@@ -466,9 +472,12 @@ export default function CompetitionDetailPage() {
     ? (problems.data ?? [])
     : (problems.data ?? []).filter((p) => p.is_published)
 
-  const approvedEnrollment = !isAdmin
+  const approvedEnrollment = isStudent
     ? (enrollments.data ?? []).find((e) => e.status === 'APPROVED')
     : undefined
+  const studentTeam = (myTeams.data ?? []).find((t) => t.id === approvedEnrollment?.team_id)
+  const studentTeamRole =
+    studentTeam?.members.find((m) => m.user_id === user?.id)?.role_in_team ?? null
   const canStudentSubmit = c.state === 'RUNNING' || c.state === 'SUBMISSION_OPEN'
 
   function confirmForce(target: string) {
@@ -751,7 +760,7 @@ export default function CompetitionDetailPage() {
         </Space>
       </Card>
 
-      {!isAdmin && c.state === 'REGISTRATION_OPEN' && (
+      {isStudent && c.state === 'REGISTRATION_OPEN' && (
         <Card title="参赛报名" size="small">
           <Space style={{ width: '100%', justifyContent: 'space-between' }} wrap>
             <Typography.Text>
@@ -764,7 +773,7 @@ export default function CompetitionDetailPage() {
         </Card>
       )}
 
-      {!isAdmin && approvedEnrollment && (canStudentSubmit || problemsVisibleToStudent) && (
+      {isStudent && approvedEnrollment && (canStudentSubmit || problemsVisibleToStudent) && (
         <Card title="我的参赛作品提交" size="small">
           <Space style={{ width: '100%', justifyContent: 'space-between' }} wrap>
             <Space direction="vertical" size={2}>
@@ -778,11 +787,11 @@ export default function CompetitionDetailPage() {
               )}
             </Space>
             <Button
-              type={canStudentSubmit ? 'primary' : 'default'}
+              type={canStudentSubmit && studentTeamRole === 'CAPTAIN' ? 'primary' : 'default'}
               loading={openStudentSubmission.isPending}
               onClick={() => openStudentSubmission.mutate(approvedEnrollment.id)}
             >
-              {canStudentSubmit ? '上传 / 提交作品' : '查看提交记录'}
+              {canStudentSubmit && studentTeamRole === 'CAPTAIN' ? '上传 / 提交作品' : '查看提交记录'}
             </Button>
           </Space>
         </Card>
@@ -1532,6 +1541,7 @@ export default function CompetitionDetailPage() {
         competitionState={c.state}
         submissionClosesAt={c.submission_closes_at}
         requireSchoolReview={c.require_school_review}
+        teamRole={studentTeamRole}
         onClose={() => setStudentSubmission(null)}
       />
     </Space>

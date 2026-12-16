@@ -59,11 +59,23 @@ async def _setup(client, admin_headers, captain_headers) -> dict:
     )
     assert added.status_code == 200, added.text
 
-    # 乙队：member 创建，自动成为乙队队长（用于越权场景）
+    # 乙队：另一名队长创建（FR-006 只有队长账号可以建队），用于跨队越权场景
+    reg = await client.post(
+        "/api/auth/register",
+        json={
+            "email": "captain2@test.edu",
+            "password": "Passw0rd!",
+            "name": "乙队队长",
+            "school": "测试大学",
+            "role": "CAPTAIN",
+        },
+    )
+    assert reg.status_code == 201, reg.text
+    captain2_headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
     team_b = await client.post(
         "/api/teams",
         json={"competition_id": comp_id, "name": "协作测试乙队"},
-        headers=member_headers,
+        headers=captain2_headers,
     )
     assert team_b.status_code == 201, team_b.text
     team_b_id = team_b.json()["id"]
@@ -78,7 +90,7 @@ async def _setup(client, admin_headers, captain_headers) -> dict:
     enr_b = await client.post(
         "/api/enrollments",
         json={"competition_id": comp_id, "team_id": team_b_id},
-        headers=member_headers,
+        headers=captain2_headers,
     )
     assert enr_b.status_code == 201, enr_b.text
     for enr_id in (enr_a.json()["id"], enr_b.json()["id"]):
@@ -98,7 +110,7 @@ async def _setup(client, admin_headers, captain_headers) -> dict:
     )
     assert sub_a.status_code == 201, sub_a.text
     sub_b = await client.post(
-        f"/api/submissions/by-enrollment/{enr_b.json()['id']}", headers=member_headers
+        f"/api/submissions/by-enrollment/{enr_b.json()['id']}", headers=captain2_headers
     )
     assert sub_b.status_code == 201, sub_b.text
 
@@ -111,7 +123,7 @@ async def _setup(client, admin_headers, captain_headers) -> dict:
     up_b = await client.post(
         f"/api/submissions/{sub_b.json()['id']}/versions",
         files={"file": ("b.pdf", b"content-of-b", "application/pdf")},
-        headers=member_headers,
+        headers=captain2_headers,
     )
     assert up_b.status_code == 201, up_b.text
 
@@ -124,6 +136,7 @@ async def _setup(client, admin_headers, captain_headers) -> dict:
         "version_a": up_a.json()["id"],
         "version_b": up_b.json()["id"],
         "member_headers": member_headers,
+        "captain2_headers": captain2_headers,
     }
 
 
@@ -319,11 +332,11 @@ class TestRevisionReviews:
         self, client, admin_headers, captain_headers
     ):
         ctx = await _setup(client, admin_headers, captain_headers)
-        # 乙队成员以乙队队长身份发起复审，甲队队长不得读取
+        # 乙队队长发起复审，甲队队长不得读取
         review_id = await _create_review(
             client,
             ctx,
-            ctx["member_headers"],
+            ctx["captain2_headers"],
             team_id=ctx["team_b_id"],
             submission_id=ctx["sub_b"],
             version_id=ctx["version_b"],
@@ -356,7 +369,7 @@ class TestRevisionReviews:
         await _create_review(
             client,
             ctx,
-            ctx["member_headers"],
+            ctx["captain2_headers"],
             team_id=ctx["team_b_id"],
             submission_id=ctx["sub_b"],
             version_id=ctx["version_b"],

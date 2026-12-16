@@ -59,6 +59,9 @@ async def create_team(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> TeamOut:
+    # FR-006：注册队伍角色为队长；教师、专家、管理员与普通队员不能建队
+    if user.role != Role.CAPTAIN.value:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "只有队长账号可以创建队伍")
     comp = await session.get(Competition, payload.competition_id)
     if comp is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "赛事不存在")

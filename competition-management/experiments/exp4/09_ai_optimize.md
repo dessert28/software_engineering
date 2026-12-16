@@ -46,7 +46,7 @@
 
 - 新增 `tests/test_results_query_budget.py::test_calculate_results_select_count_is_bounded`：断言 200、`computed == 10`、`SELECT` 数 ≤10。
 - 相关：`tests/test_flow.py::TestReviewAndResult`、`TestVisibilityRules` 全部通过。
-- 全量后端：**272 passed**；未引入新依赖。
+- 全量后端：**277 passed**；未引入新依赖。
 
 ---
 

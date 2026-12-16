@@ -69,19 +69,47 @@ async def _load_submission(session: AsyncSession, submission_id: str) -> Submiss
     return sub
 
 
-async def _ensure_allowed(session: AsyncSession, submission: Submission, user: User) -> None:
-    """只有队伍成员（含队长）或管理员能操作提交。"""
+# 按 FR 角色口径划分提交操作权限：
+# - FR-009 上传：队长；FR-010 版本管理：队长/队员；FR-011 提交/撤回：队长。
+_READ_TEAM_ROLES = frozenset(
+    {
+        TeamMemberRole.CAPTAIN.value,
+        TeamMemberRole.MEMBER.value,
+        TeamMemberRole.ADVISOR.value,
+    }
+)
+_VERSION_ROLES = frozenset({TeamMemberRole.CAPTAIN.value, TeamMemberRole.MEMBER.value})
+_CAPTAIN_ONLY = frozenset({TeamMemberRole.CAPTAIN.value})
+
+
+async def _ensure_allowed(
+    session: AsyncSession,
+    submission: Submission,
+    user: User,
+    roles: frozenset[str],
+) -> None:
+    """只有具备指定队内角色的成员或管理员能操作提交。"""
     if user.role == Role.ADMIN.value:
         return
     enr = await session.get(Enrollment, submission.enrollment_id)
     assert enr is not None
     member = (
         await session.execute(
-            select(TeamMember).where(TeamMember.team_id == enr.team_id, TeamMember.user_id == user.id)
+            select(TeamMember).where(
+                TeamMember.team_id == enr.team_id, TeamMember.user_id == user.id
+            )
         )
     ).scalar_one_or_none()
-    if member is None or member.role_in_team == TeamMemberRole.ADVISOR.value:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "只有队伍成员可以操作该提交")
+    if member is None or member.role_in_team not in roles:
+        labels = {
+            TeamMemberRole.CAPTAIN.value: "队长",
+            TeamMemberRole.MEMBER.value: "队员",
+            TeamMemberRole.ADVISOR.value: "指导教师",
+        }
+        allowed = "、".join(labels.get(r, r) for r in sorted(roles))
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, f"当前操作仅允许：{allowed}（或管理员）"
+        )
 
 
 async def _is_teacher_for_team(session: AsyncSession, user: User, team: Team) -> bool:
@@ -238,6 +266,12 @@ async def create_submission(
     if exists:
         return SubmissionOut.model_validate(await _load_submission(session, exists.id))
 
+    if (
+        user.role != Role.ADMIN.value
+        and (same_team is None or same_team.role_in_team != TeamMemberRole.CAPTAIN.value)
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "只有队长或管理员可以创建提交记录")
+
     sub = Submission(enrollment_id=enrollment_id, status=SubmissionStatus.DRAFT.value)
     session.add(sub)
     await session.flush()
@@ -251,7 +285,7 @@ async def get_submission(
     user: User = Depends(get_current_user),
 ) -> SubmissionOut:
     sub = await _load_submission(session, submission_id)
-    await _ensure_allowed(session, sub, user)
+    await _ensure_allowed(session, sub, user, _READ_TEAM_ROLES)
     return SubmissionOut.model_validate(sub)
 
 
@@ -266,7 +300,7 @@ async def upload_version(
     user: User = Depends(get_current_user),
 ) -> VersionOut:
     sub = await _load_submission(session, submission_id)
-    await _ensure_allowed(session, sub, user)
+    await _ensure_allowed(session, sub, user, _CAPTAIN_ONLY)
 
     enr = await session.get(Enrollment, sub.enrollment_id)
     assert enr is not None
@@ -398,7 +432,7 @@ async def activate_version(
     user: User = Depends(get_current_user),
 ) -> SubmissionOut:
     sub = await _load_submission(session, submission_id)
-    await _ensure_allowed(session, sub, user)
+    await _ensure_allowed(session, sub, user, _VERSION_ROLES)
     enr = await session.get(Enrollment, sub.enrollment_id)
     assert enr is not None
     comp = await session.get(Competition, enr.competition_id)
@@ -479,6 +513,11 @@ async def download_version(
                 raise HTTPException(
                     status.HTTP_403_FORBIDDEN, "只有队伍成员、本校审核教师或管理员可以下载该作品"
                 )
+            # 同校非绑定教师仅在学校审核场景下可核验材料，避免查看普通参赛作品
+            if sub.school_review_status == SchoolReviewStatus.NOT_SUBMITTED.value:
+                raise HTTPException(
+                    status.HTTP_403_FORBIDDEN, "同校教师仅可核验已提交学校审核的作品"
+                )
 
     version = (
         await session.execute(
@@ -518,7 +557,7 @@ async def request_school_review(
     user: User = Depends(get_current_user),
 ) -> SubmissionOut:
     sub = await _load_submission(session, submission_id)
-    await _ensure_allowed(session, sub, user)
+    await _ensure_allowed(session, sub, user, _CAPTAIN_ONLY)
 
     enr = await session.get(Enrollment, sub.enrollment_id)
     assert enr is not None
@@ -699,7 +738,7 @@ async def submit(
     user: User = Depends(get_current_user),
 ) -> SubmissionOut:
     sub = await _load_submission(session, submission_id)
-    await _ensure_allowed(session, sub, user)
+    await _ensure_allowed(session, sub, user, _CAPTAIN_ONLY)
 
     enr = await session.get(Enrollment, sub.enrollment_id)
     assert enr is not None
@@ -819,7 +858,7 @@ async def withdraw(
     user: User = Depends(get_current_user),
 ) -> SubmissionOut:
     sub = await _load_submission(session, submission_id)
-    await _ensure_allowed(session, sub, user)
+    await _ensure_allowed(session, sub, user, _CAPTAIN_ONLY)
 
     if sub.status != SubmissionStatus.SUBMITTED.value:
         raise HTTPException(status.HTTP_409_CONFLICT, "只有已提交状态可以撤回")

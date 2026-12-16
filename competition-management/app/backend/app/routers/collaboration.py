@@ -97,9 +97,15 @@ class ReviewDetail(BaseModel):
 
 
 # ───────────────────── 权限工具 ─────────────────────
-# 备注空间对队内所有角色开放（含 ADVISOR）；复审相关操作只面向实际参赛队员。
-_REVIEW_TEAM_ROLES = frozenset({TeamMemberRole.CAPTAIN.value, TeamMemberRole.MEMBER.value})
-_review_editors = require_roles(Role.CAPTAIN, Role.MEMBER, Role.ADMIN)
+# 备注空间对队内所有角色开放（含 ADVISOR）；FR-028 版本复审面向队伍与指导教师。
+_REVIEW_TEAM_ROLES = frozenset(
+    {
+        TeamMemberRole.CAPTAIN.value,
+        TeamMemberRole.MEMBER.value,
+        TeamMemberRole.ADVISOR.value,
+    }
+)
+_review_editors = require_roles(Role.CAPTAIN, Role.MEMBER, Role.TEACHER, Role.ADMIN)
 
 
 def _is_admin(user: User) -> bool:

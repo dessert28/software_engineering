@@ -518,6 +518,14 @@ async def list_results(
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> list[ResultOut]:
+    # FR-021：结果与评语只对参赛方、指导教师与管理员开放；评审专家不查看
+    if user.role not in (
+        Role.ADMIN.value,
+        Role.CAPTAIN.value,
+        Role.MEMBER.value,
+        Role.TEACHER.value,
+    ):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "当前角色无权查看成绩结果")
     stmt = select(CompetitionResult).where(CompetitionResult.competition_id == competition_id)
     if user.role != Role.ADMIN.value:
         stmt = stmt.where(CompetitionResult.status == ResultStatus.PUBLISHED.value)

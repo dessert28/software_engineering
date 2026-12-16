@@ -42,6 +42,7 @@ export default function MyTeamPage() {
     competitionState?: string
     submissionClosesAt?: string | null
     requireSchoolReview?: boolean
+    teamRole?: string | null
   } | null>(null)
   const [memberModalTeam, setMemberModalTeam] = useState<Team | null>(null)
   const [editTeam, setEditTeam] = useState<Team | null>(null)
@@ -170,14 +171,20 @@ export default function MyTeamPage() {
   })
 
   const createSubmission = useMutation({
-    mutationFn: ({ enrollmentId }: { enrollmentId: string; comp?: Competition }) =>
-      api.createSubmission(enrollmentId),
+    mutationFn: ({
+      enrollmentId,
+    }: {
+      enrollmentId: string
+      comp?: Competition
+      teamRole?: string | null
+    }) => api.createSubmission(enrollmentId),
     onSuccess: (sub, vars) => {
       setUploadCtx({
         submission: sub,
         competitionState: vars.comp?.state,
         submissionClosesAt: vars.comp?.submission_closes_at,
         requireSchoolReview: vars.comp?.require_school_review,
+        teamRole: vars.teamRole,
       })
       void qc.invalidateQueries({ queryKey: ['enrollments'] })
     },
@@ -199,10 +206,14 @@ export default function MyTeamPage() {
           </Typography.Text>
         </div>
         <Space>
-          <Button onClick={() => setJoinOpen(true)}>凭邀请码加入</Button>
-          <Button type="primary" onClick={() => setCreateOpen(true)}>
-            创建队伍
-          </Button>
+          {(user?.role === 'CAPTAIN' || user?.role === 'MEMBER') && (
+            <Button onClick={() => setJoinOpen(true)}>凭邀请码加入</Button>
+          )}
+          {user?.role === 'CAPTAIN' && (
+            <Button type="primary" onClick={() => setCreateOpen(true)}>
+              创建队伍
+            </Button>
+          )}
         </Space>
       </Space>
 
@@ -213,6 +224,11 @@ export default function MyTeamPage() {
         const enrollment = enrollMap.get(t.id)
         const canUpload =
           comp?.state === 'RUNNING' || comp?.state === 'SUBMISSION_OPEN'
+        const myMembership = t.members.find((m) => m.user_id === user?.id)
+        const isCaptain =
+          user?.role === 'ADMIN' || myMembership?.role_in_team === 'CAPTAIN'
+        const teamRole =
+          user?.role === 'ADMIN' ? 'CAPTAIN' : myMembership?.role_in_team ?? null
 
         return (
           <Card
@@ -240,37 +256,28 @@ export default function MyTeamPage() {
                   {` · 邀请码：${t.invite_code ?? '—'}`}
                 </Typography.Text>
                 <Space wrap>
-                  {(() => {
-                    const isCaptain =
-                      user?.role === 'ADMIN' ||
-                      t.members.some(
-                        (m) => m.user_id === user?.id && m.role_in_team === 'CAPTAIN',
-                      )
-                    return (
-                      <>
-                        {isCaptain && (
-                          <Button
-                            size="small"
-                            onClick={() => {
-                              editForm.setFieldsValue({ name: t.name, school: t.school ?? '' })
-                              setEditTeam(t)
-                            }}
-                          >
-                            编辑队伍
-                          </Button>
-                        )}
-                        <Button
-                          size="small"
-                          onClick={() => {
-                            memberForm.setFieldsValue({ role_in_team: 'MEMBER' })
-                            setMemberModalTeam(t)
-                          }}
-                        >
-                          添加成员 / 指导教师
-                        </Button>
-                      </>
-                    )
-                  })()}
+                  {isCaptain && (
+                    <>
+                      <Button
+                        size="small"
+                        onClick={() => {
+                          editForm.setFieldsValue({ name: t.name, school: t.school ?? '' })
+                          setEditTeam(t)
+                        }}
+                      >
+                        编辑队伍
+                      </Button>
+                      <Button
+                        size="small"
+                        onClick={() => {
+                          memberForm.setFieldsValue({ role_in_team: 'MEMBER' })
+                          setMemberModalTeam(t)
+                        }}
+                      >
+                        添加成员 / 指导教师
+                      </Button>
+                    </>
+                  )}
                 </Space>
               </Space>
 
@@ -356,13 +363,17 @@ export default function MyTeamPage() {
               />
 
               {!enrollment ? (
-                <Button
-                  type="primary"
-                  loading={enroll.isPending}
-                  onClick={() => enroll.mutate({ cid: t.competition_id, tid: t.id })}
-                >
-                  报名参赛
-                </Button>
+                isCaptain ? (
+                  <Button
+                    type="primary"
+                    loading={enroll.isPending}
+                    onClick={() => enroll.mutate({ cid: t.competition_id, tid: t.id })}
+                  >
+                    报名参赛
+                  </Button>
+                ) : (
+                  <Typography.Text type="secondary">报名由队长提交</Typography.Text>
+                )
               ) : (
                 <Alert
                   type={
@@ -381,23 +392,29 @@ export default function MyTeamPage() {
                     enrollment.status === 'APPROVED' ? (
                       <Button
                         size="small"
-                        type={canUpload ? 'primary' : 'default'}
+                        type={canUpload && isCaptain ? 'primary' : 'default'}
                         loading={createSubmission.isPending}
                         onClick={() =>
-                          createSubmission.mutate({ enrollmentId: enrollment.id, comp })
+                          createSubmission.mutate({
+                            enrollmentId: enrollment.id,
+                            comp,
+                            teamRole,
+                          })
                         }
                       >
-                        {canUpload ? '上传 / 提交作品' : '查看提交记录'}
+                        {canUpload && isCaptain ? '上传 / 提交作品' : '查看提交记录'}
                       </Button>
                     ) : enrollment.status === 'NEEDS_INFO' ? (
-                      <Button
-                        size="small"
-                        type="primary"
-                        loading={resubmitEnrollment.isPending}
-                        onClick={() => resubmitEnrollment.mutate(enrollment.id)}
-                      >
-                        重新提交报名
-                      </Button>
+                      isCaptain ? (
+                        <Button
+                          size="small"
+                          type="primary"
+                          loading={resubmitEnrollment.isPending}
+                          onClick={() => resubmitEnrollment.mutate(enrollment.id)}
+                        >
+                          重新提交报名
+                        </Button>
+                      ) : undefined
                     ) : undefined
                   }
                 />
@@ -544,6 +561,7 @@ export default function MyTeamPage() {
         competitionState={uploadCtx?.competitionState}
         submissionClosesAt={uploadCtx?.submissionClosesAt}
         requireSchoolReview={uploadCtx?.requireSchoolReview}
+        teamRole={uploadCtx?.teamRole}
         onClose={() => setUploadCtx(null)}
       />
     </Space>

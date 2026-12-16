@@ -28,38 +28,131 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
   return <>{children}</>
 }
 
+type Role = 'ADMIN' | 'JUDGE' | 'TEACHER' | 'CAPTAIN' | 'MEMBER'
+
+function RequireRole({ roles, children }: { roles: Role[]; children: React.ReactNode }) {
+  const { user } = useAuth()
+  if (!user) return <Navigate to="/login" replace />
+  if (!roles.includes(user.role)) return <Navigate to="/competitions" replace />
+  return <>{children}</>
+}
+
 export default function AppRoutes() {
   return (
     <Suspense fallback={<div style={{ padding: 24 }}>加载中…</div>}>
       <Routes>
-      <Route path="/login" element={<LoginPage />} />
-      <Route path="/register" element={<RegisterPage />} />
-      <Route
-        path="/"
-        element={
-          <RequireAuth>
-            <AppLayout />
-          </RequireAuth>
-        }
-      >
-        <Route index element={<Navigate to="/competitions" replace />} />
-        <Route path="competitions" element={<CompetitionListPage />} />
-        <Route path="competitions/:id" element={<CompetitionDetailPage />} />
-        <Route path="my-team" element={<MyTeamPage />} />
-        <Route path="school-review" element={<SchoolReviewPage />} />
-        <Route path="judge" element={<JudgeTasksPage />} />
-        <Route path="results" element={<ResultsPage />} />
-        <Route path="notifications" element={<NotificationsPage />} />
-        <Route path="appeals" element={<AppealsPage />} />
-        <Route path="review-ops" element={<ReviewOpsPage />} />
-        <Route path="ai-assessments" element={<AIPreAssessmentPage />} />
-        <Route path="statistics" element={<StatisticsPage />} />
-        <Route path="exports" element={<ExportsPage />} />
-        <Route path="collaboration" element={<CollaborationPage />} />
-        <Route path="audit" element={<AuditPage />} />
-        <Route path="admin" element={<AdminPage />} />
-        <Route path="*" element={<Navigate to="/competitions" replace />} />
-      </Route>
+        <Route path="/login" element={<LoginPage />} />
+        <Route path="/register" element={<RegisterPage />} />
+        <Route
+          path="/"
+          element={
+            <RequireAuth>
+              <AppLayout />
+            </RequireAuth>
+          }
+        >
+          <Route index element={<Navigate to="/competitions" replace />} />
+          <Route path="competitions" element={<CompetitionListPage />} />
+          <Route path="competitions/:id" element={<CompetitionDetailPage />} />
+          <Route
+            path="my-team"
+            element={
+              <RequireRole roles={['CAPTAIN', 'MEMBER', 'TEACHER', 'ADMIN']}>
+                <MyTeamPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="school-review"
+            element={
+              <RequireRole roles={['TEACHER', 'ADMIN']}>
+                <SchoolReviewPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="judge"
+            element={
+              <RequireRole roles={['JUDGE', 'ADMIN']}>
+                <JudgeTasksPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="results"
+            element={
+              <RequireRole roles={['CAPTAIN', 'MEMBER', 'TEACHER', 'ADMIN']}>
+                <ResultsPage />
+              </RequireRole>
+            }
+          />
+          <Route path="notifications" element={<NotificationsPage />} />
+          <Route
+            path="appeals"
+            element={
+              <RequireRole roles={['CAPTAIN', 'TEACHER', 'ADMIN']}>
+                <AppealsPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="review-ops"
+            element={
+              <RequireRole roles={['ADMIN']}>
+                <ReviewOpsPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="ai-assessments"
+            element={
+              <RequireRole roles={['JUDGE', 'ADMIN']}>
+                <AIPreAssessmentPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="statistics"
+            element={
+              <RequireRole roles={['TEACHER', 'ADMIN']}>
+                <StatisticsPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="exports"
+            element={
+              <RequireRole roles={['ADMIN']}>
+                <ExportsPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="collaboration"
+            element={
+              <RequireRole roles={['CAPTAIN', 'MEMBER', 'TEACHER', 'ADMIN']}>
+                <CollaborationPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="audit"
+            element={
+              <RequireRole roles={['ADMIN']}>
+                <AuditPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="admin"
+            element={
+              <RequireRole roles={['ADMIN']}>
+                <AdminPage />
+              </RequireRole>
+            }
+          />
+          <Route path="*" element={<Navigate to="/competitions" replace />} />
+        </Route>
       </Routes>
     </Suspense>
   )

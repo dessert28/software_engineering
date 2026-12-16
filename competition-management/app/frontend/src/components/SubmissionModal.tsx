@@ -39,6 +39,7 @@ interface SubmissionModalProps {
   competitionState?: string
   submissionClosesAt?: string | null
   requireSchoolReview?: boolean
+  teamRole?: string | null
   onClose: () => void
 }
 
@@ -58,6 +59,7 @@ export default function SubmissionModal({
   competitionState,
   submissionClosesAt,
   requireSchoolReview = false,
+  teamRole,
   onClose,
 }: SubmissionModalProps) {
   const { message } = App.useApp()
@@ -83,6 +85,10 @@ export default function SubmissionModal({
 
   const canUpload =
     competitionState === 'RUNNING' || competitionState === 'SUBMISSION_OPEN'
+  // FR 角色口径：上传/提交/撤回仅队长；队员可管理（切换）版本；指导教师只读
+  const canUploadVersion = teamRole === 'CAPTAIN'
+  const canManageVersions = teamRole === 'CAPTAIN' || teamRole === 'MEMBER'
+  const canSubmitFinal = teamRole === 'CAPTAIN'
 
   const isPastDeadline =
     !!submissionClosesAt && Date.now() > new Date(submissionClosesAt).getTime()
@@ -132,6 +138,15 @@ export default function SubmissionModal({
     mutationFn: () => api.withdrawSubmission(current!.id),
     onSuccess: () => {
       message.success('已撤回提交')
+      invalidateAll()
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+
+  const activate = useMutation({
+    mutationFn: (versionId: string) => api.activateVersion(current!.id, versionId),
+    onSuccess: () => {
+      message.success('已切换当前提交版本')
       invalidateAll()
     },
     onError: (e: Error) => message.error(e.message),
@@ -247,17 +262,33 @@ export default function SubmissionModal({
     {
       title: '操作',
       key: 'actions',
-      width: 92,
+      width: 156,
       render: (_: unknown, row) => (
-        <Button
-          type="link"
-          size="small"
-          style={{ padding: 0 }}
-          loading={downloadingId === row.id}
-          onClick={() => void handleDownloadVersion(row)}
-        >
-          下载核对
-        </Button>
+        <Space size={4}>
+          <Button
+            type="link"
+            size="small"
+            style={{ padding: 0 }}
+            loading={downloadingId === row.id}
+            onClick={() => void handleDownloadVersion(row)}
+          >
+            下载核对
+          </Button>
+          {canManageVersions &&
+            canUpload &&
+            !isFinalSubmitted &&
+            row.id !== current.current_version_id && (
+              <Button
+                type="link"
+                size="small"
+                style={{ padding: 0 }}
+                loading={activate.isPending}
+                onClick={() => activate.mutate(row.id)}
+              >
+                设为当前
+              </Button>
+            )}
+        </Space>
       ),
     },
   ]
@@ -390,6 +421,19 @@ export default function SubmissionModal({
           />
         )}
 
+        {!canUploadVersion && canUpload && !isFinalSubmitted && (
+          <Alert
+            type="info"
+            showIcon
+            message={canManageVersions ? '队员权限：可管理版本，不可上传或正式提交' : '只读视图'}
+            description={
+              canManageVersions
+                ? '按 FR 口径：队员可查看版本并切换当前版本；上传新版本、送校审、正式提交与撤回仅队长可操作。'
+                : '指导教师仅可查看与下载作品版本，不能修改提交。'
+            }
+          />
+        )}
+
         <Table
           rowKey="id"
           size="small"
@@ -399,7 +443,7 @@ export default function SubmissionModal({
           locale={{ emptyText: '暂未上传任何版本' }}
         />
 
-        {canUpload && !isFinalSubmitted && (
+        {canUpload && !isFinalSubmitted && canUploadVersion && (
           <>
             <Upload.Dragger
               maxCount={1}
@@ -469,15 +513,17 @@ export default function SubmissionModal({
 
         <Space wrap style={{ width: '100%', justifyContent: 'space-between' }}>
           <Space wrap>
-            <Button
-              disabled={!file || !canUpload || isFinalSubmitted}
-              loading={upload.isPending}
-              onClick={() => upload.mutate()}
-            >
-              上传新版本
-            </Button>
+            {canUploadVersion && (
+              <Button
+                disabled={!file || !canUpload || isFinalSubmitted}
+                loading={upload.isPending}
+                onClick={() => upload.mutate()}
+              >
+                上传新版本
+              </Button>
+            )}
 
-            {canUpload && !isFinalSubmitted && (
+            {canSubmitFinal && canUpload && !isFinalSubmitted && (
               <Button
                 type={requireSchoolReview && !schoolApprovedForCurrent ? 'primary' : 'default'}
                 icon={<CheckCircleOutlined />}
@@ -498,30 +544,32 @@ export default function SubmissionModal({
               </Button>
             )}
 
-            <Button
-              type="primary"
-              icon={<SendOutlined />}
-              loading={submit.isPending}
-              disabled={
-                !canUpload ||
-                current.versions.length === 0 ||
-                isFinalSubmitted ||
-                needsSchoolGate ||
-                !checklistComplete
-              }
-              onClick={() => submit.mutate()}
-            >
-              正式提交
-            </Button>
+            {canSubmitFinal && (
+              <Button
+                type="primary"
+                icon={<SendOutlined />}
+                loading={submit.isPending}
+                disabled={
+                  !canUpload ||
+                  current.versions.length === 0 ||
+                  isFinalSubmitted ||
+                  needsSchoolGate ||
+                  !checklistComplete
+                }
+                onClick={() => submit.mutate()}
+              >
+                正式提交
+              </Button>
+            )}
 
-            {current.status === 'SUBMITTED' && canUpload && (
+            {canSubmitFinal && current.status === 'SUBMITTED' && canUpload && (
               <Button danger loading={withdraw.isPending} onClick={() => withdraw.mutate()}>
                 撤回提交
               </Button>
             )}
           </Space>
 
-          {!isFinalSubmitted && !checklistComplete && canUpload && (
+          {canSubmitFinal && !isFinalSubmitted && !checklistComplete && canUpload && (
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
               请先勾选上方 3 项脱敏与规范自检
             </Typography.Text>
