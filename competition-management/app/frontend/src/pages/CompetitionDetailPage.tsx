@@ -34,6 +34,7 @@ import {
   type Announcement,
   type CompetitionPayload,
   type Enrollment,
+  type ExpertProgress,
   type ProblemAttachment,
   type ProblemSet,
   type ReviewTask,
@@ -106,10 +107,13 @@ interface EditCompetitionFormValues {
   min_team_size?: number
   max_team_size?: number
   require_school_review?: boolean
+  rule_profile_id?: string | null
   registration_opens_at?: Dayjs | null
   registration_closes_at?: Dayjs | null
   submission_opens_at?: Dayjs | null
   submission_closes_at?: Dayjs | null
+  appeal_opens_at?: Dayjs | null
+  appeal_closes_at?: Dayjs | null
 }
 
 export default function CompetitionDetailPage() {
@@ -122,6 +126,8 @@ export default function CompetitionDetailPage() {
   const [reason, setReason] = useState('')
   const [editOpen, setEditOpen] = useState(false)
   const [editForm] = Form.useForm<EditCompetitionFormValues>()
+  const [pauseOpen, setPauseOpen] = useState(false)
+  const [pauseReason, setPauseReason] = useState('')
 
   const [annOpen, setAnnOpen] = useState(false)
   const [annForm] = Form.useForm<{ title: string; body: string }>()
@@ -140,6 +146,8 @@ export default function CompetitionDetailPage() {
 
   const [reviewingEnrollment, setReviewingEnrollment] = useState<Enrollment | null>(null)
   const [reviewComment, setReviewComment] = useState('')
+  const [overrideSubmission, setOverrideSubmission] = useState<AdminSubmissionItem | null>(null)
+  const [overrideReason, setOverrideReason] = useState('')
 
   const [assignOpen, setAssignOpen] = useState(false)
   const [assignForm] = Form.useForm<{
@@ -150,6 +158,11 @@ export default function CompetitionDetailPage() {
 
   const comp = useQuery({ queryKey: ['competition', id], queryFn: () => api.competition(id) })
   const meta = useQuery({ queryKey: ['lifecycle'], queryFn: api.lifecycle })
+  const ruleProfiles = useQuery({
+    queryKey: ['rule-profiles'],
+    queryFn: api.ruleProfiles,
+    enabled: isAdmin,
+  })
   const announcements = useQuery({
     queryKey: ['announcements', id],
     queryFn: () => api.announcements(id),
@@ -163,6 +176,11 @@ export default function CompetitionDetailPage() {
   const progress = useQuery({
     queryKey: ['progress', id],
     queryFn: () => api.progress(id),
+    enabled: isAdmin && !!id,
+  })
+  const expertProgress = useQuery({
+    queryKey: ['progress-expert', id],
+    queryFn: () => api.progressByExpert(id),
     enabled: isAdmin && !!id,
   })
   const enrollments = useQuery({
@@ -227,6 +245,13 @@ export default function CompetitionDetailPage() {
         submission_closes_at: v.submission_closes_at
           ? v.submission_closes_at.toISOString()
           : null,
+        appeal_opens_at: v.appeal_opens_at
+          ? v.appeal_opens_at.toISOString()
+          : null,
+        appeal_closes_at: v.appeal_closes_at
+          ? v.appeal_closes_at.toISOString()
+          : null,
+        rule_profile_id: v.rule_profile_id ?? null,
       }
       return api.updateCompetition(id, payload)
     },
@@ -235,6 +260,36 @@ export default function CompetitionDetailPage() {
       setEditOpen(false)
       void qc.invalidateQueries({ queryKey: ['competition', id] })
       void qc.invalidateQueries({ queryKey: ['competitions'] })
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+
+  const pauseComp = useMutation({
+    mutationFn: (why: string) => api.pauseCompetition(id, why),
+    onSuccess: () => {
+      message.success('赛事已暂停')
+      setPauseOpen(false)
+      setPauseReason('')
+      void qc.invalidateQueries({ queryKey: ['competition', id] })
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+
+  const remindReviewers = useMutation({
+    mutationFn: () => api.reviewReminders(id),
+    onSuccess: (res) => {
+      message.success(
+        `已向 ${res.reviewers} 位专家发送提醒（待办 ${res.tasks} 项，其中逾期 ${res.overdue} 项）`,
+      )
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+
+  const resumeComp = useMutation({
+    mutationFn: () => api.resumeCompetition(id),
+    onSuccess: () => {
+      message.success('赛事已恢复')
+      void qc.invalidateQueries({ queryKey: ['competition', id] })
     },
     onError: (e: Error) => message.error(e.message),
   })
@@ -342,6 +397,18 @@ export default function CompetitionDetailPage() {
     onError: (e: Error) => message.error(e.message),
   })
 
+  const adminOverride = useMutation({
+    mutationFn: ({ submissionId, reason }: { submissionId: string; reason: string }) =>
+      api.adminOverrideSubmit(submissionId, reason),
+    onSuccess: () => {
+      message.success('作品已由管理员特批提交')
+      setOverrideSubmission(null)
+      setOverrideReason('')
+      void qc.invalidateQueries({ queryKey: ['competition-submissions', id] })
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+
   const createReviewTask = useMutation({
     mutationFn: (v: { submission_id: string; reviewer_id: string; due_at?: Dayjs | null }) =>
       api.createReviewTask({
@@ -429,6 +496,9 @@ export default function CompetitionDetailPage() {
       registration_closes_at: c.registration_closes_at ? dayjs(c.registration_closes_at) : null,
       submission_opens_at: c.submission_opens_at ? dayjs(c.submission_opens_at) : null,
       submission_closes_at: c.submission_closes_at ? dayjs(c.submission_closes_at) : null,
+      appeal_opens_at: c.appeal_opens_at ? dayjs(c.appeal_opens_at) : null,
+      appeal_closes_at: c.appeal_closes_at ? dayjs(c.appeal_closes_at) : null,
+      rule_profile_id: c.rule_profile_id ?? null,
     })
     setEditOpen(true)
   }
@@ -494,18 +564,32 @@ export default function CompetitionDetailPage() {
     {
       title: '操作',
       key: 'actions',
-      width: 110,
+      width: 190,
       render: (_: unknown, row) => (
-        <Button
-          type="link"
-          size="small"
-          onClick={() => {
-            assignForm.setFieldsValue({ submission_id: row.id })
-            setAssignOpen(true)
-          }}
-        >
-          分配评审
-        </Button>
+        <Space size={0} wrap>
+          <Button
+            type="link"
+            size="small"
+            onClick={() => {
+              assignForm.setFieldsValue({ submission_id: row.id })
+              setAssignOpen(true)
+            }}
+          >
+            分配评审
+          </Button>
+          {!['SUBMITTED', 'LOCKED'].includes(row.status) && (
+            <Button
+              type="link"
+              size="small"
+              onClick={() => {
+                setOverrideReason('')
+                setOverrideSubmission(row)
+              }}
+            >
+              特批提交
+            </Button>
+          )}
+        </Space>
       ),
     },
   ]
@@ -557,6 +641,7 @@ export default function CompetitionDetailPage() {
             <Space direction="vertical" size={6}>
               <Space wrap size={8}>
                 <Tag color={stateColor(c.state)}>{stateLabel(c.state)}</Tag>
+                {c.is_paused && <Tag color="error">已暂停</Tag>}
                 {c.require_school_review && <Tag color="cyan">提交前学校审核已开启</Tag>}
                 {c.edition && <span className="mmcm-hero-chip">{c.edition}</span>}
                 {c.organizer && <span className="mmcm-hero-chip">{c.organizer}</span>}
@@ -572,9 +657,21 @@ export default function CompetitionDetailPage() {
                 variant="banner"
               />
               {isAdmin && (
-                <Button disabled={isArchived} onClick={openEditCompetitionModal}>
-                  编辑赛事
-                </Button>
+                <>
+                  <Button disabled={isArchived} onClick={openEditCompetitionModal}>
+                    编辑赛事
+                  </Button>
+                  {!isArchived &&
+                    (c.is_paused ? (
+                      <Button loading={resumeComp.isPending} onClick={() => resumeComp.mutate()}>
+                        恢复赛事
+                      </Button>
+                    ) : (
+                      <Button danger onClick={() => setPauseOpen(true)}>
+                        暂停赛事
+                      </Button>
+                    ))}
+                </>
               )}
             </Space>
           </div>
@@ -597,6 +694,14 @@ export default function CompetitionDetailPage() {
             />
           </div>
 
+          {c.is_paused && (
+            <Alert
+              type="warning"
+              showIcon
+              message="赛事已暂停"
+              description={`暂停原因：${c.pause_reason ?? '—'}。暂停期间禁止状态迁移、建队报名、上传提交与评审操作。`}
+            />
+          )}
           <Descriptions size="small" column={{ xs: 1, sm: 2, md: 3 }}>
             <Descriptions.Item label="届次">{c.edition ?? '—'}</Descriptions.Item>
             <Descriptions.Item label="主办方">{c.organizer ?? '—'}</Descriptions.Item>
@@ -966,7 +1071,34 @@ export default function CompetitionDetailPage() {
                   suffix="%"
                 />
               </Space>
+              <Table<ExpertProgress>
+                rowKey="reviewer_id"
+                size="small"
+                loading={expertProgress.isLoading}
+                dataSource={expertProgress.data ?? []}
+                pagination={false}
+                locale={{ emptyText: <Empty description="暂无专家评审任务" /> }}
+                columns={[
+                  {
+                    title: '评审专家',
+                    render: (_: unknown, r: ExpertProgress) =>
+                      r.reviewer_name ?? r.reviewer_email ?? r.reviewer_id.slice(0, 8),
+                  },
+                  { title: '任务数', dataIndex: 'total_tasks', width: 80 },
+                  { title: '已完成', dataIndex: 'submitted', width: 80 },
+                  { title: '已逾期', dataIndex: 'overdue', width: 80 },
+                  {
+                    title: '完成率',
+                    dataIndex: 'completion_rate',
+                    width: 90,
+                    render: (v: number) => `${Math.round(v * 100)}%`,
+                  },
+                ]}
+              />
               <Space wrap>
+                <Button loading={remindReviewers.isPending} onClick={() => remindReviewers.mutate()}>
+                  发送评审提醒
+                </Button>
                 <Button loading={calculate.isPending} onClick={() => calculate.mutate()}>
                   汇总成绩
                 </Button>
@@ -1031,6 +1163,27 @@ export default function CompetitionDetailPage() {
       )}
 
       <Modal
+        title="暂停赛事"
+        open={pauseOpen}
+        onCancel={() => setPauseOpen(false)}
+        onOk={() => pauseComp.mutate(pauseReason.trim())}
+        confirmLoading={pauseComp.isPending}
+        okButtonProps={{ disabled: pauseReason.trim().length < 2 }}
+        okText="确认暂停"
+        cancelText="取消"
+      >
+        <Typography.Paragraph type="secondary">
+          暂停后保留当前生命周期状态，但会禁止状态迁移、建队报名、上传提交与评审操作。
+        </Typography.Paragraph>
+        <Input.TextArea
+          rows={3}
+          value={pauseReason}
+          onChange={(e) => setPauseReason(e.target.value)}
+          placeholder="请填写暂停原因（至少 2 个字）"
+        />
+      </Modal>
+
+      <Modal
         title="编辑赛事"
         open={editOpen}
         onCancel={() => setEditOpen(false)}
@@ -1090,6 +1243,24 @@ export default function CompetitionDetailPage() {
               <DatePicker showTime />
             </Form.Item>
           </Space>
+          <Space style={{ width: '100%' }} size={12} wrap>
+            <Form.Item name="appeal_opens_at" label="申诉开始时间">
+              <DatePicker showTime />
+            </Form.Item>
+            <Form.Item name="appeal_closes_at" label="申诉截止时间">
+              <DatePicker showTime />
+            </Form.Item>
+          </Space>
+          <Form.Item name="rule_profile_id" label="规则档案（评分细则 / 汇总策略 / AI 阈值）">
+            <Select
+              allowClear
+              placeholder="留空使用默认评分细则"
+              options={(ruleProfiles.data ?? []).map((p) => ({
+                value: p.id,
+                label: `${p.name} · v${p.version}（${p.aggregation}）`,
+              }))}
+            />
+          </Form.Item>
           <Form.Item name="description" label="赛事简介">
             <Input.TextArea rows={3} />
           </Form.Item>
@@ -1278,6 +1449,33 @@ export default function CompetitionDetailPage() {
             />
           </Space>
         )}
+      </Modal>
+
+      <Modal
+        title={`管理员特批提交${overrideSubmission ? ` · ${overrideSubmission.team_name}` : ''}`}
+        open={!!overrideSubmission}
+        onCancel={() => setOverrideSubmission(null)}
+        onOk={() => {
+          if (!overrideSubmission) return
+          adminOverride.mutate({
+            submissionId: overrideSubmission.id,
+            reason: overrideReason.trim(),
+          })
+        }}
+        confirmLoading={adminOverride.isPending}
+        okButtonProps={{ disabled: overrideReason.trim().length < 4 }}
+        okText="确认特批提交"
+        cancelText="取消"
+      >
+        <Typography.Paragraph type="secondary">
+          特批提交会绕过截止时间 / 时间窗限制，并记录授权原因到审计日志。
+        </Typography.Paragraph>
+        <Input.TextArea
+          rows={3}
+          value={overrideReason}
+          onChange={(e) => setOverrideReason(e.target.value)}
+          placeholder="请填写特批授权原因（至少 4 个字）"
+        />
       </Modal>
 
       <Modal

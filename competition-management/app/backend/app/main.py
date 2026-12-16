@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 
@@ -17,13 +18,17 @@ from app.routers import auth as auth_router
 from app.routers import collaboration as collaboration_router
 from app.routers import competitions as competitions_router
 from app.routers import exports as exports_router
+from app.routers import jobs as jobs_router
 from app.routers import notifications as notifications_router
+from app.routers import ocr as ocr_router
 from app.routers import results as results_router
 from app.routers import review_ops as review_ops_router
 from app.routers import reviews as reviews_router
+from app.routers import rule_profiles as rule_profiles_router
 from app.routers import statistics as statistics_router
 from app.routers import submissions as submissions_router
 from app.routers import teams as teams_router
+from app.routers import users as users_router
 
 logger = logging.getLogger("mmcm")
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
@@ -31,10 +36,16 @@ logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # 建表。生产环境改 Alembic 迁移，初版用 create_all 快速起步。
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
-        await conn.run_sync(ensure_sqlite_columns)
+    if settings.auto_migrate:
+        # 生产/测试可开启 DB_AUTO_MIGRATE=true，由 Alembic 按版本升级表结构。
+        from app.db.migrations import upgrade_database
+
+        await asyncio.to_thread(upgrade_database, settings.resolved_sync_database_url)
+    else:
+        # 本地开发默认：create_all 建表 + SQLite 缺列补齐，保证单机快速起步。
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+            await conn.run_sync(ensure_sqlite_columns)
 
     if settings.seed_on_startup:
         from app.db.seed import seed_if_empty
@@ -87,6 +98,10 @@ for module in (
     statistics_router,
     collaboration_router,
     ai_assessments_router,
+    users_router,
+    rule_profiles_router,
+    ocr_router,
+    jobs_router,
 ):
     app.include_router(module.router, prefix=settings.api_prefix)
 

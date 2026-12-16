@@ -2,6 +2,7 @@ import { Navigate, Route, Routes } from 'react-router-dom'
 
 import AppLayout from './components/AppLayout'
 import { useAuth } from './components/AuthContext'
+import AdminPage from './pages/AdminPage'
 import AIPreAssessmentPage from './pages/AIPreAssessmentPage'
 import AppealsPage from './pages/AppealsPage'
 import AuditPage from './pages/AuditPage'
@@ -53,6 +54,7 @@ export default function AppRoutes() {
         <Route path="exports" element={<ExportsPage />} />
         <Route path="collaboration" element={<CollaborationPage />} />
         <Route path="audit" element={<AuditPage />} />
+        <Route path="admin" element={<AdminPage />} />
         <Route path="*" element={<Navigate to="/competitions" replace />} />
       </Route>
     </Routes>

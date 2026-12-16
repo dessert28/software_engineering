@@ -31,6 +31,11 @@ export interface Competition {
   max_team_size: number
   require_school_review: boolean
   rule_profile_id: string | null
+  appeal_opens_at?: string | null
+  appeal_closes_at?: string | null
+  is_paused?: boolean
+  paused_at?: string | null
+  pause_reason?: string | null
 }
 
 export interface CompetitionPayload {
@@ -47,6 +52,9 @@ export interface CompetitionPayload {
   submission_closes_at?: string | null
   review_closes_at?: string | null
   result_publishes_at?: string | null
+  rule_profile_id?: string | null
+  appeal_opens_at?: string | null
+  appeal_closes_at?: string | null
 }
 
 export interface ProblemAttachment {
@@ -97,6 +105,7 @@ export interface TeamMemberRow {
   role_in_team: string
   name: string | null
   email: string | null
+  confirmed_at?: string | null
 }
 
 export interface Team {
@@ -142,6 +151,27 @@ export interface SubmissionVersion {
   file_name?: string | null
   file_size?: number | null
   md5?: string | null
+  parse_status?: string
+  parse_method?: string | null
+  parsed_chars?: number
+}
+
+export interface OcrTask {
+  id: string
+  version_id: string
+  competition_id: string
+  submission_id: string
+  status: string
+  reason: string | null
+  error_message: string | null
+  extracted_chars: number
+  file_name: string | null
+  version_no: number | null
+  engine?: string | null
+  handled_by: string | null
+  handled_at: string | null
+  created_at: string
+  updated_at: string
 }
 
 export interface SchoolReviewQueueItem {
@@ -238,6 +268,10 @@ export interface Notification {
   body: string
   status: string
   channel: string
+  scheduled_at?: string | null
+  attempts?: number
+  last_error?: string | null
+  sent_at?: string | null
   read_by: string | null
   read_at: string | null
   created_at: string
@@ -258,6 +292,7 @@ export interface NotificationCreate {
   target_role?: string
   title: string
   body?: string
+  scheduled_at?: string
   channel?: string
 }
 
@@ -350,6 +385,78 @@ export interface ArchiveRecord {
   archived_by: string | null
   note: string | null
   created_at: string
+}
+
+export interface RuleProfileItem {
+  key: string
+  label?: string
+  weight: number
+}
+
+export interface RuleProfile {
+  id: string
+  name: string
+  version: number
+  items: RuleProfileItem[]
+  aggregation: 'MEAN' | 'TRIMMED_MEAN' | 'MEDIAN'
+  ai_thresholds: Record<string, number>
+  is_active: boolean
+  created_at: string
+}
+
+export interface AdminUser {
+  id: string
+  email: string
+  name: string
+  role: string
+  school: string | null
+  is_active: boolean
+  can_review: boolean
+  expertise: string | null
+  created_at: string
+}
+
+export interface AppealAttachment {
+  id: string
+  appeal_id: string
+  blob_id: string
+  display_name: string
+  file_size: number
+  mime_type: string | null
+  uploaded_by: string | null
+  created_at: string
+}
+
+export interface ResultRevision {
+  id: string
+  competition_id: string
+  revision_no: number
+  reason: string | null
+  created_by: string | null
+  created_at: string
+  results: Array<{
+    id: string
+    team_id: string
+    team_name: string
+    final_score: number
+    rank: number | null
+    award: string | null
+    status: string
+    review_count: number
+  }>
+}
+
+export interface ExpertProgress {
+  reviewer_id: string
+  reviewer_name: string | null
+  reviewer_email: string | null
+  total_tasks: number
+  assigned: number
+  in_progress: number
+  submitted: number
+  overdue: number
+  replaced: number
+  completion_rate: number
 }
 
 /** 队内协作备注（FR-028） */
@@ -512,11 +619,53 @@ export interface AIRiskFlagsOut {
 }
 
 const TOKEN_KEY = 'mmcm.token'
+const REFRESH_KEY = 'mmcm.refresh'
 
 export const tokenStore = {
   get: () => localStorage.getItem(TOKEN_KEY),
+  getRefresh: () => localStorage.getItem(REFRESH_KEY),
+  setTokens: (access: string, refresh?: string | null) => {
+    localStorage.setItem(TOKEN_KEY, access)
+    if (refresh) localStorage.setItem(REFRESH_KEY, refresh)
+    else localStorage.removeItem(REFRESH_KEY)
+  },
   set: (t: string) => localStorage.setItem(TOKEN_KEY, t),
-  clear: () => localStorage.removeItem(TOKEN_KEY),
+  clear: () => {
+    localStorage.removeItem(TOKEN_KEY)
+    localStorage.removeItem(REFRESH_KEY)
+  },
+}
+
+let refreshInFlight: Promise<string | null> | null = null
+
+async function refreshAccessToken(): Promise<string | null> {
+  if (refreshInFlight) return refreshInFlight
+  const refresh = tokenStore.getRefresh()
+  if (!refresh) return null
+  refreshInFlight = (async () => {
+    try {
+      const resp = await fetch('/api/auth/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ refresh_token: refresh }),
+      })
+      if (!resp.ok) {
+        tokenStore.clear()
+        return null
+      }
+      const data = (await resp.json()) as {
+        access_token: string
+        refresh_token?: string | null
+      }
+      tokenStore.setTokens(data.access_token, data.refresh_token)
+      return data.access_token
+    } catch {
+      return null
+    } finally {
+      refreshInFlight = null
+    }
+  })()
+  return refreshInFlight
 }
 
 export class ApiError extends Error {
@@ -538,7 +687,19 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     headers.set('Content-Type', 'application/json')
   }
 
-  const resp = await fetch(`/api${path}`, { ...init, headers })
+  let resp = await fetch(`/api${path}`, { ...init, headers })
+  const isAuthEndpoint =
+    path.startsWith('/auth/login') ||
+    path.startsWith('/auth/register') ||
+    path.startsWith('/auth/refresh') ||
+    path.startsWith('/auth/logout')
+  if (resp.status === 401 && !isAuthEndpoint && tokenStore.getRefresh()) {
+    const fresh = await refreshAccessToken()
+    if (fresh) {
+      headers.set('Authorization', `Bearer ${fresh}`)
+      resp = await fetch(`/api${path}`, { ...init, headers })
+    }
+  }
 
   if (resp.status === 401) {
     tokenStore.clear()
@@ -571,7 +732,14 @@ async function downloadBlob(
   const headers = new Headers()
   const token = tokenStore.get()
   if (token) headers.set('Authorization', `Bearer ${token}`)
-  const resp = await fetch(url, { headers })
+  let resp = await fetch(url, { headers })
+  if (resp.status === 401 && tokenStore.getRefresh()) {
+    const fresh = await refreshAccessToken()
+    if (fresh) {
+      headers.set('Authorization', `Bearer ${fresh}`)
+      resp = await fetch(url, { headers })
+    }
+  }
   if (resp.status === 401) {
     tokenStore.clear()
     if (!location.pathname.startsWith('/login')) location.assign('/login')
@@ -596,7 +764,7 @@ async function downloadBlob(
 
 export const api = {
   login: (email: string, password: string) =>
-    request<{ access_token: string; user: User }>('/auth/login', {
+    request<{ access_token: string; refresh_token?: string | null; user: User }>('/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password }),
     }),
@@ -608,12 +776,67 @@ export const api = {
     school?: string
     role?: 'CAPTAIN' | 'MEMBER'
   }) =>
-    request<{ access_token: string; user: User }>('/auth/register', {
+    request<{ access_token: string; refresh_token?: string | null; user: User }>('/auth/register', {
       method: 'POST',
       body: JSON.stringify(body),
     }),
 
+  logout: () =>
+    request<{ revoked: boolean }>('/auth/logout', {
+      method: 'POST',
+      body: JSON.stringify({ refresh_token: tokenStore.getRefresh() }),
+    }),
+
   me: () => request<User>('/auth/me'),
+
+  // ── 账号管理与个人资料 ──
+  updateMe: (body: { name?: string; school?: string }) =>
+    request<AdminUser>('/users/me', { method: 'PATCH', body: JSON.stringify(body) }),
+  changePassword: (body: { old_password: string; new_password: string }) =>
+    request<void>('/users/me/password', { method: 'POST', body: JSON.stringify(body) }),
+  users: (params: { role?: string; keyword?: string } = {}) => {
+    const q = new URLSearchParams()
+    if (params.role) q.set('role', params.role)
+    if (params.keyword) q.set('keyword', params.keyword)
+    const s = q.toString()
+    return request<AdminUser[]>(`/users${s ? `?${s}` : ''}`)
+  },
+  createUser: (body: {
+    email: string
+    name: string
+    password: string
+    role: 'ADMIN' | 'TEACHER' | 'JUDGE'
+    school?: string
+    expertise?: string
+  }) => request<AdminUser>('/users', { method: 'POST', body: JSON.stringify(body) }),
+  updateUser: (
+    id: string,
+    body: { name?: string; school?: string; expertise?: string; can_review?: boolean; is_active?: boolean },
+  ) => request<AdminUser>(`/users/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+
+  // ── 规则档案 ──
+  ruleProfiles: () => request<RuleProfile[]>('/rule-profiles'),
+  createRuleProfile: (body: {
+    name: string
+    version: number
+    items: RuleProfileItem[]
+    aggregation?: 'MEAN' | 'TRIMMED_MEAN' | 'MEDIAN'
+    ai_thresholds?: Record<string, number>
+    is_active?: boolean
+  }) => request<RuleProfile>('/rule-profiles', { method: 'POST', body: JSON.stringify(body) }),
+  updateRuleProfile: (
+    id: string,
+    body: {
+      items?: RuleProfileItem[]
+      aggregation?: 'MEAN' | 'TRIMMED_MEAN' | 'MEDIAN'
+      ai_thresholds?: Record<string, number>
+      is_active?: boolean
+    },
+  ) =>
+    request<RuleProfile>(`/rule-profiles/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
 
   competitions: () => request<Competition[]>('/competitions'),
   competition: (id: string) => request<Competition>(`/competitions/${id}`),
@@ -630,6 +853,35 @@ export const api = {
     request<{ competition: Competition; previous_state: string; allowed_next: string[] }>(
       `/competitions/${id}/transition`,
       { method: 'POST', body: JSON.stringify({ target, reason }) },
+    ),
+  pauseCompetition: (id: string, reason: string) =>
+    request<Competition>(`/competitions/${id}/pause`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  resumeCompetition: (id: string, reason?: string) =>
+    request<Competition>(`/competitions/${id}/resume`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  autoAdvanceCompetitions: () =>
+    request<Array<{ competition_id: string; title: string; from: string; to: string }>>(
+      '/competitions/auto-advance',
+      { method: 'POST' },
+    ),
+  withdrawResult: (cid: string, resultId: string, reason: string) =>
+    request<ResultRow>(`/competitions/${cid}/results/${resultId}/withdraw`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
+  activateVersion: (submissionId: string, versionId: string) =>
+    request<Submission>(`/submissions/${submissionId}/versions/${versionId}/activate`, {
+      method: 'POST',
+    }),
+  reviewReminders: (cid: string) =>
+    request<{ tasks: number; reviewers: number; overdue: number; notified: number }>(
+      `/competitions/${cid}/review-reminders`,
+      { method: 'POST' },
     ),
 
   announcements: (cid: string) => request<Announcement[]>(`/competitions/${cid}/announcements`),
@@ -684,7 +936,17 @@ export const api = {
   myTeams: () => request<Team[]>('/teams'),
   team: (id: string) => request<Team>(`/teams/${id}`),
   createTeam: (competition_id: string, name: string, school?: string) =>
-    request<Team>('/teams', { method: 'POST', body: JSON.stringify({ competition_id, name, school }) }),
+    request<Team>('/teams', {
+      method: 'POST',
+      body: JSON.stringify({ competition_id, name, school }),
+    }),
+  joinTeam: (invite_code: string) =>
+    request<Team>('/teams/join', {
+      method: 'POST',
+      body: JSON.stringify({ invite_code }),
+    }),
+  confirmAdvisor: (teamId: string) =>
+    request<Team>(`/teams/${teamId}/confirm-advisor`, { method: 'POST' }),
   addMember: (teamId: string, body: { user_id?: string; email?: string; name?: string; role_in_team?: string }) =>
     request<Team>(`/teams/${teamId}/members`, { method: 'POST', body: JSON.stringify(body) }),
 
@@ -724,6 +986,11 @@ export const api = {
     request<Submission>(`/submissions/${id}/submit`, { method: 'POST' }),
   withdrawSubmission: (id: string) =>
     request<Submission>(`/submissions/${id}/withdraw`, { method: 'POST' }),
+  adminOverrideSubmit: (id: string, reason: string) =>
+    request<Submission>(`/submissions/${id}/admin-override-submit`, {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }),
   requestSchoolReview: (id: string) =>
     request<Submission>(`/submissions/${id}/request-school-review`, { method: 'POST' }),
   schoolReview: (id: string, status: 'APPROVED' | 'REJECTED', comment?: string) =>
@@ -740,6 +1007,42 @@ export const api = {
   },
   competitionSubmissions: (cid: string) =>
     request<AdminSubmissionItem[]>(`/competitions/${cid}/submissions`),
+
+  // ── OCR 队列 ──
+  ocrTasks: (params: { competition_id?: string; status?: string; limit?: number; offset?: number } = {}) => {
+    const q = new URLSearchParams()
+    if (params.competition_id) q.set('competition_id', params.competition_id)
+    if (params.status) q.set('status', params.status)
+    if (params.limit) q.set('limit', String(params.limit))
+    if (params.offset) q.set('offset', String(params.offset))
+    const s = q.toString()
+    return request<OcrTask[]>(`/ocr-tasks${s ? `?${s}` : ''}`)
+  },
+  completeOcrTask: (id: string, text: string) =>
+    request<OcrTask>(`/ocr-tasks/${id}/complete`, {
+      method: 'POST',
+      body: JSON.stringify({ text }),
+    }),
+  failOcrTask: (id: string, error: string) =>
+    request<OcrTask>(`/ocr-tasks/${id}/fail`, {
+      method: 'POST',
+      body: JSON.stringify({ error }),
+    }),
+  retryOcrTask: (id: string) =>
+    request<OcrTask>(`/ocr-tasks/${id}/retry`, { method: 'POST' }),
+
+  // ── 队伍维护与补充材料 ──
+  updateTeam: (teamId: string, body: { name?: string; school?: string }) =>
+    request<Team>(`/teams/${teamId}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  removeTeamMember: (teamId: string, userId: string) =>
+    request<void>(`/teams/${teamId}/members/${userId}`, { method: 'DELETE' }),
+  transferCaptain: (teamId: string, userId: string) =>
+    request<Team>(`/teams/${teamId}/transfer-captain`, {
+      method: 'POST',
+      body: JSON.stringify({ user_id: userId }),
+    }),
+  resubmitEnrollment: (enrollmentId: string) =>
+    request<Enrollment>(`/enrollments/${enrollmentId}/resubmit`, { method: 'POST' }),
 
   judges: () => request<User[]>('/judges'),
   createJudge: (body: {
@@ -771,11 +1074,15 @@ export const api = {
     }),
 
   progress: (cid: string) => request<ReviewProgress>(`/competitions/${cid}/review-progress`),
+  progressByExpert: (cid: string) =>
+    request<ExpertProgress[]>(`/competitions/${cid}/review-progress/by-expert`),
+  resultRevisions: (cid: string) =>
+    request<ResultRevision[]>(`/competitions/${cid}/result-revisions`),
   results: (cid: string) => request<ResultRow[]>(`/competitions/${cid}/results`),
   allResults: (cid: string) => request<ResultRow[]>(`/competitions/${cid}/results/all`),
-  calculate: (cid: string) =>
-    request<{ computed: number; skipped: string[]; results: ResultRow[] }>(
-      `/competitions/${cid}/results/calculate`,
+  calculate: (cid: string, reason?: string) =>
+    request<{ computed: number; skipped: string[]; results: ResultRow[]; revision_no?: number }>(
+      `/competitions/${cid}/results/calculate${reason ? `?reason=${encodeURIComponent(reason)}` : ''}`,
       { method: 'POST' },
     ),
   publish: (cid: string) =>
@@ -794,6 +1101,10 @@ export const api = {
   notificationRecipients: () => request<RecipientOption[]>('/notifications/recipients'),
   sendNotification: (body: NotificationCreate) =>
     request<Notification[]>('/notifications', { method: 'POST', body: JSON.stringify(body) }),
+  dispatchNotifications: () =>
+    request<{ dispatched: number }>('/notifications/dispatch', { method: 'POST' }),
+  retryNotification: (id: string) =>
+    request<Notification>(`/notifications/${id}/retry`, { method: 'POST' }),
   deleteNotification: (id: string) =>
     request<void>(`/notifications/${id}`, { method: 'DELETE' }),
   allNotifications: (params: { competition_id?: string; role?: string; unread_only?: boolean } = {}) => {
@@ -824,6 +1135,21 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ decision, resolution }),
     }),
+  appealAttachments: (appealId: string) =>
+    request<AppealAttachment[]>(`/appeals/${appealId}/attachments`),
+  uploadAppealAttachment: (appealId: string, file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<AppealAttachment>(`/appeals/${appealId}/attachments`, {
+      method: 'POST',
+      body: fd,
+    })
+  },
+  downloadAppealAttachment: (appealId: string, attachment: AppealAttachment) =>
+    downloadBlob(
+      `/api/appeals/${appealId}/attachments/${attachment.id}/download`,
+      attachment.display_name,
+    ),
 
   // ── 评审异常与复核（FR-017 / FR-018）──
   reviewExceptions: (cid: string) =>
@@ -888,6 +1214,28 @@ export const api = {
     const token = tokenStore.get()
     if (token) headers.set('Authorization', `Bearer ${token}`)
     const resp = await fetch(`/api/exports/${job.id}/content`, { headers })
+    if (resp.status === 401 && tokenStore.getRefresh()) {
+      const fresh = await refreshAccessToken()
+      if (fresh) {
+        headers.set('Authorization', `Bearer ${fresh}`)
+        const retried = await fetch(`/api/exports/${job.id}/content`, { headers })
+        if (retried.ok) {
+          if (job.export_format.toUpperCase() === 'ZIP') {
+            return {
+              blob: await retried.blob(),
+              fileName: `competition-${job.id.slice(0, 8)}.zip`,
+            }
+          }
+          const content = await retried.text()
+          return {
+            blob: new Blob([content], {
+              type: 'text/csv; charset=utf-8',
+            }),
+            fileName: `${job.data_kind}-${job.id.slice(0, 8)}.csv`,
+          }
+        }
+      }
+    }
     if (!resp.ok) {
       let detail = `下载失败（${resp.status}）`
       try {
@@ -898,8 +1246,14 @@ export const api = {
       }
       throw new ApiError(detail, resp.status)
     }
-    const content = await resp.text()
     const format = job.export_format.toUpperCase()
+    if (format === 'ZIP') {
+      return {
+        blob: await resp.blob(),
+        fileName: `competition-${job.id.slice(0, 8)}.zip`,
+      }
+    }
+    const content = await resp.text()
     const mediaType = format === 'JSON' ? 'application/json' : 'text/csv; charset=utf-8'
     const ext = format === 'JSON' ? 'json' : 'csv'
     return {
@@ -914,6 +1268,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ note }),
     }),
+  downloadArchiveSnapshot: (cid: string, archiveId: string) =>
+    downloadBlob(
+      `/api/competitions/${cid}/archive/${archiveId}/content`,
+      `archive-${archiveId.slice(0, 8)}.json`,
+    ),
+  restoreArchive: (cid: string, archiveId: string) =>
+    request<{ competition_id: string; title: string; source_archive_id: string }>(
+      `/competitions/${cid}/archive/${archiveId}/restore`,
+      { method: 'POST' },
+    ),
 
   // ── 协作与复审（FR-028）──
   createTeamNote: (teamId: string, content: string) =>

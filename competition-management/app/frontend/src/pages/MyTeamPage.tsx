@@ -11,6 +11,7 @@ import {
   Input,
   List,
   Modal,
+  Popconfirm,
   Select,
   Space,
   Tag,
@@ -18,6 +19,7 @@ import {
 } from 'antd'
 
 import { api, type Competition, type Submission, type Team } from '../api/client'
+import { useAuth } from '../components/AuthContext'
 import CountdownBadge from '../components/CountdownBadge'
 import SubmissionModal from '../components/SubmissionModal'
 import { ENROLLMENT_LABEL, stateColor, stateLabel } from '../lib/labels'
@@ -28,9 +30,12 @@ function enrollmentLabel(status: string): string {
 }
 
 export default function MyTeamPage() {
+  const { user } = useAuth()
   const { message } = App.useApp()
   const qc = useQueryClient()
   const [createOpen, setCreateOpen] = useState(false)
+  const [joinOpen, setJoinOpen] = useState(false)
+  const [joinCode, setJoinCode] = useState('')
   const [createForm] = Form.useForm<{ competition_id: string; name: string; school?: string }>()
   const [uploadCtx, setUploadCtx] = useState<{
     submission: Submission
@@ -39,6 +44,8 @@ export default function MyTeamPage() {
     requireSchoolReview?: boolean
   } | null>(null)
   const [memberModalTeam, setMemberModalTeam] = useState<Team | null>(null)
+  const [editTeam, setEditTeam] = useState<Team | null>(null)
+  const [editForm] = Form.useForm<{ name: string; school?: string }>()
   const [memberForm] = Form.useForm<{
     role_in_team: 'MEMBER' | 'ADVISOR'
     email: string
@@ -57,6 +64,26 @@ export default function MyTeamPage() {
       message.success('队伍已创建，你已成为队长')
       setCreateOpen(false)
       createForm.resetFields()
+      void qc.invalidateQueries({ queryKey: ['my-teams'] })
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+
+  const joinTeam = useMutation({
+    mutationFn: (code: string) => api.joinTeam(code.trim()),
+    onSuccess: (team) => {
+      message.success(`已加入队伍：${team.name}`)
+      setJoinOpen(false)
+      setJoinCode('')
+      void qc.invalidateQueries({ queryKey: ['my-teams'] })
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+
+  const confirmAdvisor = useMutation({
+    mutationFn: (teamId: string) => api.confirmAdvisor(teamId),
+    onSuccess: () => {
+      message.success('已确认指导教师绑定')
       void qc.invalidateQueries({ queryKey: ['my-teams'] })
     },
     onError: (e: Error) => message.error(e.message),
@@ -101,6 +128,47 @@ export default function MyTeamPage() {
     onError: (e: Error) => message.error(e.message),
   })
 
+  const patchTeam = useMutation({
+    mutationFn: ({ teamId, body }: { teamId: string; body: { name?: string; school?: string } }) =>
+      api.updateTeam(teamId, body),
+    onSuccess: () => {
+      message.success('队伍信息已更新')
+      setEditTeam(null)
+      editForm.resetFields()
+      void qc.invalidateQueries({ queryKey: ['my-teams'] })
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+
+  const removeMember = useMutation({
+    mutationFn: ({ teamId, userId }: { teamId: string; userId: string }) =>
+      api.removeTeamMember(teamId, userId),
+    onSuccess: () => {
+      message.success('成员已移除')
+      void qc.invalidateQueries({ queryKey: ['my-teams'] })
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+
+  const transferCaptain = useMutation({
+    mutationFn: ({ teamId, userId }: { teamId: string; userId: string }) =>
+      api.transferCaptain(teamId, userId),
+    onSuccess: () => {
+      message.success('队长已转让')
+      void qc.invalidateQueries({ queryKey: ['my-teams'] })
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+
+  const resubmitEnrollment = useMutation({
+    mutationFn: (enrollmentId: string) => api.resubmitEnrollment(enrollmentId),
+    onSuccess: () => {
+      message.success('报名已重新提交，等待审核')
+      void qc.invalidateQueries({ queryKey: ['enrollments'] })
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+
   const createSubmission = useMutation({
     mutationFn: ({ enrollmentId }: { enrollmentId: string; comp?: Competition }) =>
       api.createSubmission(enrollmentId),
@@ -130,9 +198,12 @@ export default function MyTeamPage() {
             只有在「报名开放」期内才能建队报名；报名通过审核后才能提交作品。
           </Typography.Text>
         </div>
-        <Button type="primary" onClick={() => setCreateOpen(true)}>
-          创建队伍
-        </Button>
+        <Space>
+          <Button onClick={() => setJoinOpen(true)}>凭邀请码加入</Button>
+          <Button type="primary" onClick={() => setCreateOpen(true)}>
+            创建队伍
+          </Button>
+        </Space>
       </Space>
 
       {teams.data?.length === 0 && <Empty description="你还没有队伍" />}
@@ -168,15 +239,39 @@ export default function MyTeamPage() {
                   {t.school ? ` · 学校：${t.school}` : ''}
                   {` · 邀请码：${t.invite_code ?? '—'}`}
                 </Typography.Text>
-                <Button
-                  size="small"
-                  onClick={() => {
-                    memberForm.setFieldsValue({ role_in_team: 'MEMBER' })
-                    setMemberModalTeam(t)
-                  }}
-                >
-                  添加成员 / 指导教师
-                </Button>
+                <Space wrap>
+                  {(() => {
+                    const isCaptain =
+                      user?.role === 'ADMIN' ||
+                      t.members.some(
+                        (m) => m.user_id === user?.id && m.role_in_team === 'CAPTAIN',
+                      )
+                    return (
+                      <>
+                        {isCaptain && (
+                          <Button
+                            size="small"
+                            onClick={() => {
+                              editForm.setFieldsValue({ name: t.name, school: t.school ?? '' })
+                              setEditTeam(t)
+                            }}
+                          >
+                            编辑队伍
+                          </Button>
+                        )}
+                        <Button
+                          size="small"
+                          onClick={() => {
+                            memberForm.setFieldsValue({ role_in_team: 'MEMBER' })
+                            setMemberModalTeam(t)
+                          }}
+                        >
+                          添加成员 / 指导教师
+                        </Button>
+                      </>
+                    )
+                  })()}
+                </Space>
               </Space>
 
               <List
@@ -184,7 +279,54 @@ export default function MyTeamPage() {
                 header={<Typography.Text strong>成员</Typography.Text>}
                 dataSource={t.members}
                 renderItem={(m) => (
-                  <List.Item>
+                  <List.Item
+                    actions={
+                      m.role_in_team === 'ADVISOR' &&
+                      !m.confirmed_at &&
+                      m.user_id === user?.id
+                        ? [
+                            <Button
+                              key="confirm"
+                              type="link"
+                              size="small"
+                              loading={confirmAdvisor.isPending}
+                              onClick={() => confirmAdvisor.mutate(t.id)}
+                            >
+                              确认指导绑定
+                            </Button>,
+                          ]
+                        : m.role_in_team !== 'CAPTAIN' &&
+                            (user?.role === 'ADMIN' ||
+                              t.members.some(
+                                (x) => x.user_id === user?.id && x.role_in_team === 'CAPTAIN',
+                              ))
+                          ? [
+                            <Popconfirm
+                              key="captain"
+                              title="确认转让队长？"
+                              onConfirm={() =>
+                                transferCaptain.mutate({ teamId: t.id, userId: m.user_id })
+                              }
+                            >
+                              <Button type="link" size="small">
+                                设为队长
+                              </Button>
+                            </Popconfirm>,
+                            <Popconfirm
+                              key="remove"
+                              title="确认移除该成员？"
+                              onConfirm={() =>
+                                removeMember.mutate({ teamId: t.id, userId: m.user_id })
+                              }
+                            >
+                              <Button type="link" size="small" danger>
+                                移除
+                              </Button>
+                            </Popconfirm>,
+                            ]
+                          : undefined
+                    }
+                  >
                     <Space>
                       <Tag
                         color={
@@ -203,6 +345,11 @@ export default function MyTeamPage() {
                       </Tag>
                       {m.name ?? m.user_id}{' '}
                       {m.email && <Typography.Text type="secondary">{m.email}</Typography.Text>}
+                      {m.role_in_team === 'ADVISOR' && (
+                        <Tag color={m.confirmed_at ? 'success' : 'warning'}>
+                          {m.confirmed_at ? '已确认绑定' : '待教师确认'}
+                        </Tag>
+                      )}
                     </Space>
                   </List.Item>
                 )}
@@ -242,6 +389,15 @@ export default function MyTeamPage() {
                       >
                         {canUpload ? '上传 / 提交作品' : '查看提交记录'}
                       </Button>
+                    ) : enrollment.status === 'NEEDS_INFO' ? (
+                      <Button
+                        size="small"
+                        type="primary"
+                        loading={resubmitEnrollment.isPending}
+                        onClick={() => resubmitEnrollment.mutate(enrollment.id)}
+                      >
+                        重新提交报名
+                      </Button>
                     ) : undefined
                   }
                 />
@@ -250,6 +406,26 @@ export default function MyTeamPage() {
           </Card>
         )
       })}
+
+      <Modal
+        title="凭邀请码加入队伍"
+        open={joinOpen}
+        onCancel={() => setJoinOpen(false)}
+        onOk={() => joinTeam.mutate(joinCode)}
+        confirmLoading={joinTeam.isPending}
+        okButtonProps={{ disabled: joinCode.trim().length < 4 }}
+        okText="加入"
+        cancelText="取消"
+      >
+        <Typography.Paragraph type="secondary">
+          输入队长提供的邀请码加入赛事队伍；仅报名开放期内有效。
+        </Typography.Paragraph>
+        <Input
+          value={joinCode}
+          onChange={(e) => setJoinCode(e.target.value)}
+          placeholder="邀请码"
+        />
+      </Modal>
 
       <Modal
         title="创建队伍"
@@ -327,6 +503,38 @@ export default function MyTeamPage() {
           </Form.Item>
           <Form.Item name="contact" label="联系方式">
             <Input placeholder="选填（手机号或微信号）" />
+          </Form.Item>
+        </Form>
+      </Modal>
+
+      <Modal
+        title={`编辑队伍${editTeam ? ` · ${editTeam.name}` : ''}`}
+        open={!!editTeam}
+        onCancel={() => {
+          setEditTeam(null)
+          editForm.resetFields()
+        }}
+        onOk={() => editForm.submit()}
+        confirmLoading={patchTeam.isPending}
+        destroyOnClose
+      >
+        <Form
+          form={editForm}
+          layout="vertical"
+          onFinish={(values) => {
+            if (!editTeam) return
+            patchTeam.mutate({ teamId: editTeam.id, body: values })
+          }}
+        >
+          <Form.Item
+            name="name"
+            label="队伍名称"
+            rules={[{ required: true, message: '请输入队伍名称' }]}
+          >
+            <Input />
+          </Form.Item>
+          <Form.Item name="school" label="所属学校">
+            <Input />
           </Form.Item>
         </Form>
       </Modal>

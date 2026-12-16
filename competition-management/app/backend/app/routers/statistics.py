@@ -11,7 +11,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -88,11 +88,17 @@ class ResultStats(BaseModel):
     award_distribution: dict[str, int] = Field(
         default_factory=dict, description="按奖项名称汇总的获奖队伍数"
     )
+    score_distribution: dict[str, int] = Field(
+        default_factory=dict, description="成绩分段分布：0-59 / 60-69 / 70-79 / 80-89 / 90-100"
+    )
 
 
 class TeamStats(BaseModel):
     total: int = Field(0, description="统计范围内的队伍总数")
     with_submission: int = Field(0, description="已创建提交的队伍数")
+    by_school: dict[str, int] = Field(
+        default_factory=dict, description="按学校汇总的队伍数（未填学校记为 未填写）"
+    )
 
 
 class CompetitionStatisticsOut(BaseModel):
@@ -104,6 +110,8 @@ class CompetitionStatisticsOut(BaseModel):
     review: ReviewStats
     result: ResultStats
     team: TeamStats
+    start_at: datetime | None = Field(default=None, description="统计时间范围开始（created_at 过滤）")
+    end_at: datetime | None = Field(default=None, description="统计时间范围结束（created_at 过滤）")
     notes: list[str] = Field(default_factory=list, description="统计口径说明")
 
 
@@ -138,12 +146,31 @@ class OverviewOut(BaseModel):
 )
 async def competition_statistics(
     competition_id: str,
+    start_at: datetime | None = Query(default=None),
+    end_at: datetime | None = Query(default=None),
     session: AsyncSession = Depends(get_session),
     user: User = Depends(_stats_reader),
 ) -> CompetitionStatisticsOut:
     comp = await session.get(Competition, competition_id)
     if comp is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "赛事不存在")
+
+    def _aware(dt: datetime) -> datetime:
+        return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+    if start_at is not None and end_at is not None and _aware(start_at) > _aware(end_at):
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "start_at 不能晚于 end_at")
+
+    def _in_range(obj: object) -> bool:
+        created = getattr(obj, "created_at", None)
+        if created is None:
+            return True
+        created_aware = _aware(created)
+        if start_at is not None and created_aware < _aware(start_at):
+            return False
+        if end_at is not None and created_aware > _aware(end_at):
+            return False
+        return True
 
     is_admin = user.role == Role.ADMIN.value
     scope: Literal["ALL", "MY_TEAMS"] = "ALL" if is_admin else "MY_TEAMS"
@@ -165,7 +192,7 @@ async def competition_statistics(
     enr_stmt = select(Enrollment).where(Enrollment.competition_id == competition_id)
     if scoped_team_ids is not None:
         enr_stmt = enr_stmt.where(Enrollment.team_id.in_(scoped_team_ids))
-    enrollments = (await session.execute(enr_stmt)).scalars().all()
+    enrollments = [e for e in (await session.execute(enr_stmt)).scalars().all() if _in_range(e)]
 
     def _enr_count(value: str) -> int:
         return sum(1 for e in enrollments if e.status == value)
@@ -180,11 +207,15 @@ async def competition_statistics(
 
     # ── 提交（通过报名关联到队伍范围）──
     enrollment_ids = [e.id for e in enrollments]
-    submissions = (
-        await session.execute(
-            select(Submission).where(Submission.enrollment_id.in_(enrollment_ids))
-        )
-    ).scalars().all()
+    submissions = [
+        s
+        for s in (
+            await session.execute(
+                select(Submission).where(Submission.enrollment_id.in_(enrollment_ids))
+            )
+        ).scalars().all()
+        if _in_range(s)
+    ]
 
     def _sub_count(value: str) -> int:
         return sum(1 for s in submissions if s.status == value)
@@ -204,7 +235,7 @@ async def competition_statistics(
         task_stmt = task_stmt.where(ReviewTask.submission_id.in_(submission_ids))
     else:
         task_stmt = task_stmt.where(False)  # 范围内无提交 -> 无任务
-    tasks = (await session.execute(task_stmt)).scalars().all()
+    tasks = [t for t in (await session.execute(task_stmt)).scalars().all() if _in_range(t)]
 
     def _task_count(value: str) -> int:
         return sum(1 for t in tasks if t.status == value)
@@ -231,13 +262,27 @@ async def competition_statistics(
             CompetitionResult.team_id.in_(scoped_team_ids),
             CompetitionResult.status == ResultStatus.PUBLISHED.value,
         )
-    results = (await session.execute(result_stmt)).scalars().all()
+    results = [
+        r for r in (await session.execute(result_stmt)).scalars().all() if _in_range(r)
+    ]
 
     scores = [r.final_score for r in results]
     award_dist: dict[str, int] = {}
     for r in results:
         if r.award:
             award_dist[r.award] = award_dist.get(r.award, 0) + 1
+    score_dist = {"0-59": 0, "60-69": 0, "70-79": 0, "80-89": 0, "90-100": 0}
+    for score in scores:
+        if score < 60:
+            score_dist["0-59"] += 1
+        elif score < 70:
+            score_dist["60-69"] += 1
+        elif score < 80:
+            score_dist["70-79"] += 1
+        elif score < 90:
+            score_dist["80-89"] += 1
+        else:
+            score_dist["90-100"] += 1
     result_stats = ResultStats(
         total=len(results),
         draft=sum(1 for r in results if r.status == ResultStatus.DRAFT.value),
@@ -246,22 +291,30 @@ async def competition_statistics(
         max_final_score=round(max(scores), 2) if scores else 0.0,
         min_final_score=round(min(scores), 2) if scores else 0.0,
         award_distribution=award_dist,
+        score_distribution=score_dist,
     )
 
     # ── 队伍 ──
     team_stmt = select(Team).where(Team.competition_id == competition_id)
     if scoped_team_ids is not None:
         team_stmt = team_stmt.where(Team.id.in_(scoped_team_ids))
-    teams = (await session.execute(team_stmt)).scalars().all()
+    teams = [t for t in (await session.execute(team_stmt)).scalars().all() if _in_range(t)]
     submitted_enrollment_ids = {s.enrollment_id for s in submissions}
     with_submission = sum(1 for e in enrollments if e.id in submitted_enrollment_ids)
-    team_stats = TeamStats(total=len(teams), with_submission=with_submission)
+    by_school: dict[str, int] = {}
+    for team in teams:
+        key = team.school or "未填写"
+        by_school[key] = by_school.get(key, 0) + 1
+    team_stats = TeamStats(
+        total=len(teams), with_submission=with_submission, by_school=by_school
+    )
 
     notes = [
         "approved 仅统计 APPROVED 状态报名，其余状态分别计入 pending/rejected/needs_info",
         "avg_final_score 含草稿成绩，仅管理员可见完整分布；教师视角仅计入已发布(PUBLISHED)成绩",
         "completion_rate = 已提交(SUBMITTED)评审任务数 / 任务总数，保留 4 位小数",
         "管理员(ADMIN)统计全部赛事数据(scope=ALL)；教师(TEACHER)仅统计本人以 ADVISOR 身份指导的队伍(scope=MY_TEAMS)",
+        "start_at/end_at 按各业务对象 created_at 过滤统计范围；成绩分段为 0-59/60-69/70-79/80-89/90-100",
     ]
 
     return CompetitionStatisticsOut(
@@ -273,6 +326,8 @@ async def competition_statistics(
         review=review_stats,
         result=result_stats,
         team=team_stats,
+        start_at=start_at,
+        end_at=end_at,
         notes=notes,
     )
 

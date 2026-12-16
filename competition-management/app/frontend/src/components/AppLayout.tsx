@@ -12,11 +12,26 @@ import {
   LogoutOutlined,
   RobotOutlined,
   SafetyCertificateOutlined,
+  SettingOutlined,
   SolutionOutlined,
   TeamOutlined,
   TrophyOutlined,
 } from '@ant-design/icons'
-import { Avatar, Badge, Button, Layout, Menu, Space, Tag, Typography } from 'antd'
+import {
+  App,
+  Avatar,
+  Badge,
+  Button,
+  Form,
+  Input,
+  Layout,
+  Menu,
+  Modal,
+  Space,
+  Tabs,
+  Tag,
+  Typography,
+} from 'antd'
 import type { MenuProps } from 'antd'
 
 import { api } from '../api/client'
@@ -40,14 +55,21 @@ const ROUTE_META: { prefix: string; title: string; badge: string }[] = [
   { prefix: '/exports', title: '数据导出与只读归档', badge: '完整可追溯快照' },
   { prefix: '/notifications', title: '站内通知中心', badge: '校审 / 评阅 / 成绩推送' },
   { prefix: '/audit', title: '全操作审计日志', badge: '只 INSERT 不可篡改' },
+  { prefix: '/admin', title: '系统管理与规则配置', badge: '账号管理 · 规则档案版本' },
 ]
 
 /** 菜单按角色与数模核心链路分组：评审专家看不到报名管理，参赛方看不到审计。 */
 export default function AppLayout() {
-  const { user, logout, hasRole } = useAuth()
+  const { user, logout, refresh, hasRole } = useAuth()
+  const { message } = App.useApp()
   const navigate = useNavigate()
   const location = useLocation()
   const [collapsed, setCollapsed] = useState(false)
+  const [accountOpen, setAccountOpen] = useState(false)
+  const [savingProfile, setSavingProfile] = useState(false)
+  const [savingPassword, setSavingPassword] = useState(false)
+  const [profileForm] = Form.useForm()
+  const [passwordForm] = Form.useForm()
 
   const unread = useQuery({
     queryKey: ['unread-count'],
@@ -186,6 +208,11 @@ export default function AppLayout() {
             icon: <AuditOutlined />,
             label: <Link to="/audit">审计日志</Link>,
           },
+          {
+            key: '/admin',
+            icon: <SettingOutlined />,
+            label: <Link to="/admin">系统管理</Link>,
+          },
         )
       }
       groups.push({
@@ -212,6 +239,7 @@ export default function AppLayout() {
     '/statistics',
     '/exports',
     '/audit',
+    '/admin',
   ]
   const selected = allKeys.find((k) => location.pathname.startsWith(k)) ?? '/competitions'
   const routeInfo =
@@ -308,16 +336,29 @@ export default function AppLayout() {
               </Tag>
             )}
             <Space size={8}>
-              <Avatar
+              <Button
+                type="text"
                 size="small"
-                style={{
-                  background: 'linear-gradient(135deg, #1e40af 0%, #0d9488 100%)',
-                  fontWeight: 600,
+                onClick={() => {
+                  profileForm.setFieldsValue({
+                    name: user?.name,
+                    school: user?.school ?? '',
+                  })
+                  setAccountOpen(true)
                 }}
               >
-                {user?.name?.[0] ?? '?'}
-              </Avatar>
-              <Typography.Text strong>{user?.name}</Typography.Text>
+                <Avatar
+                  size="small"
+                  style={{
+                    background: 'linear-gradient(135deg, #1e40af 0%, #0d9488 100%)',
+                    fontWeight: 600,
+                    marginRight: 6,
+                  }}
+                >
+                  {user?.name?.[0] ?? '?'}
+                </Avatar>
+                <Typography.Text strong>{user?.name}</Typography.Text>
+              </Button>
               {user && <Tag color="blue">{roleLabel(user.role)}</Tag>}
             </Space>
             <Button
@@ -340,6 +381,112 @@ export default function AppLayout() {
           </div>
         </Content>
       </Layout>
+
+      <Modal
+        title="账号设置"
+        open={accountOpen}
+        onCancel={() => setAccountOpen(false)}
+        footer={null}
+        destroyOnClose
+      >
+        <Tabs
+          items={[
+            {
+              key: 'profile',
+              label: '个人资料',
+              children: (
+                <Form
+                  form={profileForm}
+                  layout="vertical"
+                  onFinish={async (values: { name: string; school?: string }) => {
+                    setSavingProfile(true)
+                    try {
+                      await api.updateMe({
+                        name: values.name,
+                        school: values.school?.trim() || undefined,
+                      })
+                      await refresh()
+                      message.success('个人资料已更新')
+                    } catch (e) {
+                      message.error((e as Error).message)
+                    } finally {
+                      setSavingProfile(false)
+                    }
+                  }}
+                >
+                  <Form.Item name="name" label="姓名" rules={[{ required: true, min: 2 }]}>
+                    <Input />
+                  </Form.Item>
+                  <Form.Item name="school" label="学校">
+                    <Input />
+                  </Form.Item>
+                  <Button type="primary" htmlType="submit" loading={savingProfile}>
+                    保存资料
+                  </Button>
+                </Form>
+              ),
+            },
+            {
+              key: 'password',
+              label: '修改密码',
+              children: (
+                <Form
+                  form={passwordForm}
+                  layout="vertical"
+                  onFinish={async (values: {
+                    old_password: string
+                    new_password: string
+                    confirm: string
+                  }) => {
+                    if (values.new_password !== values.confirm) {
+                      message.error('两次输入的新密码不一致')
+                      return
+                    }
+                    setSavingPassword(true)
+                    try {
+                      await api.changePassword({
+                        old_password: values.old_password,
+                        new_password: values.new_password,
+                      })
+                      message.success('密码已修改')
+                      passwordForm.resetFields()
+                    } catch (e) {
+                      message.error((e as Error).message)
+                    } finally {
+                      setSavingPassword(false)
+                    }
+                  }}
+                >
+                  <Form.Item
+                    name="old_password"
+                    label="原密码"
+                    rules={[{ required: true, message: '请输入原密码' }]}
+                  >
+                    <Input.Password />
+                  </Form.Item>
+                  <Form.Item
+                    name="new_password"
+                    label="新密码"
+                    rules={[{ required: true, min: 8, message: '至少 8 位' }]}
+                  >
+                    <Input.Password />
+                  </Form.Item>
+                  <Form.Item
+                    name="confirm"
+                    label="确认新密码"
+                    rules={[{ required: true, message: '请再次输入新密码' }]}
+                  >
+                    <Input.Password />
+                  </Form.Item>
+                  <Button type="primary" htmlType="submit" loading={savingPassword}>
+                    修改密码
+                  </Button>
+                </Form>
+              ),
+            },
+          ]}
+        />
+      </Modal>
     </Layout>
   )
 }

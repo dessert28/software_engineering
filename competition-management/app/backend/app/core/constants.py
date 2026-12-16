@@ -73,6 +73,30 @@ class SubmissionStatus(StrEnum):
     LOCKED = "LOCKED"
 
 
+class ParseStatus(StrEnum):
+    """文档解析状态：成功提取正文 / 需 OCR / 解析失败 / 类型不支持 / 旧数据未解析。"""
+
+    PARSED = "PARSED"
+    OCR_REQUIRED = "OCR_REQUIRED"
+    FAILED = "FAILED"
+    UNSUPPORTED = "UNSUPPORTED"
+    NOT_PARSED = "NOT_PARSED"
+
+
+class OcrStatus(StrEnum):
+    PENDING = "PENDING"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+
+
+class JobStatus(StrEnum):
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    CANCELED = "CANCELED"
+
+
 class SchoolReviewStatus(StrEnum):
     NOT_SUBMITTED = "NOT_SUBMITTED"
     PENDING = "PENDING"
@@ -123,6 +147,10 @@ class AuditAction(StrEnum):
     ESCALATE = "ESCALATE"
     REGISTER = "REGISTER"
     SCHOOL_REVIEW = "SCHOOL_REVIEW"
+    OCR = "OCR"
+    PAUSE = "PAUSE"
+    RESUME = "RESUME"
+    LOGOUT = "LOGOUT"
 
 
 # ─────────────── P1/P2 新增状态枚举 ───────────────

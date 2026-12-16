@@ -7,6 +7,7 @@ interface AuthState {
   loading: boolean
   login: (email: string, password: string) => Promise<User>
   logout: () => void
+  refresh: () => Promise<User | null>
   hasRole: (...roles: User['role'][]) => boolean
 }
 
@@ -18,7 +19,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   // 刷新页面时用已存 token 换回用户信息
   useEffect(() => {
-    if (!tokenStore.get()) {
+    if (!tokenStore.get() && !tokenStore.getRefresh()) {
       setLoading(false)
       return
     }
@@ -34,14 +35,27 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       user,
       loading,
       async login(email, password) {
-        const { access_token, user: u } = await api.login(email, password)
-        tokenStore.set(access_token)
+        const { access_token, refresh_token, user: u } = await api.login(email, password)
+        tokenStore.setTokens(access_token, refresh_token)
         setUser(u)
         return u
       },
       logout() {
+        void api.logout().catch(() => undefined)
         tokenStore.clear()
         setUser(null)
+      },
+      async refresh() {
+        if (!tokenStore.get() && !tokenStore.getRefresh()) return null
+        try {
+          const u = await api.me()
+          setUser(u)
+          return u
+        } catch {
+          tokenStore.clear()
+          setUser(null)
+          return null
+        }
       },
       hasRole: (...roles) => !!user && roles.includes(user.role),
     }),

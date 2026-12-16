@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -13,9 +15,11 @@ from sqlalchemy.orm import selectinload
 from app.core.constants import (
     AuditAction,
     CompetitionState,
+    RecheckStatus,
     ResultStatus,
     ReviewTaskStatus,
     Role,
+    ScoreAuthority,
 )
 from app.core.deps import get_current_user, require_roles
 from app.db.session import get_session
@@ -23,6 +27,8 @@ from app.models import (
     Competition,
     CompetitionResult,
     Enrollment,
+    Recheck,
+    ResultRevision,
     ReviewTask,
     ScoreRecord,
     Submission,
@@ -33,11 +39,23 @@ from app.models import (
 from app.schemas import CalculateResponse, ResultOut
 from app.services import audit
 from app.services.notify import notify_users
-from app.services.rules import aggregate_scores, assign_ranks
+from app.services.rules import aggregate_values, assign_ranks
 
 router = APIRouter(tags=["结果"])
 
 _admin = require_roles(Role.ADMIN)
+
+
+class ResultRevisionOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: str
+    competition_id: str
+    revision_no: int
+    reason: str | None
+    created_by: str | None
+    created_at: datetime
+    results: list[dict[str, object]] = []
 
 
 def _award_for(rank: int | None, total: int) -> str | None:
@@ -61,14 +79,22 @@ def _award_for(rank: int | None, total: int) -> str | None:
 )
 async def calculate_results(
     competition_id: str,
+    reason: str | None = Query(default=None, max_length=500),
     session: AsyncSession = Depends(get_session),
     admin: User = Depends(_admin),
 ) -> CalculateResponse:
     comp = await session.get(Competition, competition_id)
     if comp is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "赛事不存在")
-    if comp.state not in (CompetitionState.REVIEWING.value, CompetitionState.RESULT_PENDING.value):
-        raise HTTPException(status.HTTP_409_CONFLICT, "只有评审中或结果待发布状态可以汇总")
+    if comp.state not in (
+        CompetitionState.REVIEWING.value,
+        CompetitionState.RESULT_PENDING.value,
+        CompetitionState.RESULT_PUBLISHED.value,
+        CompetitionState.APPEAL.value,
+    ):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "只有评审中、结果待发布、结果已发布或申诉阶段可以汇总"
+        )
 
     # 收集每个提交的评分
     tasks = (
@@ -79,12 +105,30 @@ async def calculate_results(
         )
     ).scalars().unique().all()
 
-    by_submission: dict[str, list[ScoreRecord]] = {}
+    # 复核结论：完成复核的评分用 revised_total 替代原分（原始 ScoreRecord 不变）
+    rechecks = (
+        await session.execute(
+            select(Recheck).where(
+                Recheck.competition_id == competition_id,
+                Recheck.status == RecheckStatus.COMPLETED.value,
+            )
+        )
+    ).scalars().all()
+    revised_by_score = {
+        r.original_score_id: r.revised_total
+        for r in rechecks
+        if r.revised_total is not None
+    }
+
+    by_submission: dict[str, list[float]] = {}
     for t in tasks:
         if t.status != ReviewTaskStatus.SUBMITTED.value:
             continue
-        if t.scores:
-            by_submission.setdefault(t.submission_id, []).extend(t.scores)
+        for s in t.scores:
+            if s.authority == ScoreAuthority.ADVISORY.value:
+                continue
+            value = revised_by_score.get(s.id, s.total_score)
+            by_submission.setdefault(t.submission_id, []).append(float(value))
 
     strategy = comp.rule_profile.aggregation if comp.rule_profile else "MEAN"
 
@@ -109,14 +153,14 @@ async def calculate_results(
             skipped.append(f"队伍 {enr.team_id}：未创建提交")
             continue
 
-        scores = by_submission.get(submission.id, [])
-        if not scores:
+        score_values = by_submission.get(submission.id, [])
+        if not score_values:
             skipped.append(f"队伍 {enr.team_id}：尚无有效评分")
             continue
 
         team = await session.get(Team, enr.team_id)
-        final = aggregate_scores(scores, strategy)
-        scored.append((enr.team_id, team.name if team else enr.team_id, final, len(scores)))
+        final = aggregate_values(score_values, strategy)
+        scored.append((enr.team_id, team.name if team else enr.team_id, final, len(score_values)))
 
     # 排名
     rank_map = assign_ranks([(t[0], t[2]) for t in scored])
@@ -152,22 +196,100 @@ async def calculate_results(
         await session.rollback()
         raise HTTPException(status.HTTP_409_CONFLICT, "成绩汇总冲突，请重试") from None
 
+    results.sort(key=lambda r: (r.rank or 9999, r.team_id))
+    snapshot: list[dict[str, object]] = [
+        {
+            "id": r.id,
+            "team_id": r.team_id,
+            "team_name": r.team_name,
+            "final_score": r.final_score,
+            "rank": r.rank,
+            "award": r.award,
+            "status": r.status,
+            "review_count": r.review_count,
+        }
+        for r in results
+    ]
+    max_no = (
+        await session.execute(
+            select(func.coalesce(func.max(ResultRevision.revision_no), 0)).where(
+                ResultRevision.competition_id == competition_id
+            )
+        )
+    ).scalar_one()
+    revision = ResultRevision(
+        competition_id=competition_id,
+        revision_no=int(max_no) + 1,
+        snapshot_json=json.dumps(snapshot, ensure_ascii=False),
+        reason=reason,
+        created_by=admin.id,
+    )
+    session.add(revision)
+    await session.flush()
+
     await audit.record(
         session,
         action=AuditAction.UPDATE,
         object_type="CompetitionResult",
         object_id=competition_id,
         actor=admin,
-        after={"computed": len(results), "skipped": len(skipped), "strategy": strategy},
+        after={
+            "computed": len(results),
+            "skipped": len(skipped),
+            "strategy": strategy,
+            "revision_no": revision.revision_no,
+            "revised_scores": len(revised_by_score),
+        },
+        reason=reason,
     )
 
-    results.sort(key=lambda r: (r.rank or 9999, r.team_id))
     return CalculateResponse(
         competition_id=competition_id,
         computed=len(results),
         skipped=skipped,
         results=[ResultOut.model_validate(r) for r in results],
+        revision_no=revision.revision_no,
     )
+
+
+@router.get(
+    "/competitions/{competition_id}/result-revisions",
+    response_model=list[ResultRevisionOut],
+    summary="成绩汇总修订历史（FR-019）",
+)
+async def list_result_revisions(
+    competition_id: str,
+    session: AsyncSession = Depends(get_session),
+    _admin: User = Depends(_admin),
+) -> list[ResultRevisionOut]:
+    comp = await session.get(Competition, competition_id)
+    if comp is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "赛事不存在")
+    rows = (
+        await session.execute(
+            select(ResultRevision)
+            .where(ResultRevision.competition_id == competition_id)
+            .order_by(ResultRevision.revision_no.desc())
+        )
+    ).scalars().all()
+    out: list[ResultRevisionOut] = []
+    for row in rows:
+        try:
+            parsed = json.loads(row.snapshot_json or "[]")
+        except json.JSONDecodeError:
+            parsed = []
+        out.append(
+            ResultRevisionOut(
+                id=row.id,
+                competition_id=row.competition_id,
+                revision_no=row.revision_no,
+                reason=row.reason,
+                created_by=row.created_by,
+                created_at=row.created_at,
+                results=parsed if isinstance(parsed, list) else [],
+            )
+        )
+    return out
 
 
 @router.post(
@@ -183,9 +305,14 @@ async def publish_results(
     comp = await session.get(Competition, competition_id)
     if comp is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "赛事不存在")
-    if comp.state != CompetitionState.RESULT_PENDING.value:
+    if comp.state not in (
+        CompetitionState.RESULT_PENDING.value,
+        CompetitionState.RESULT_PUBLISHED.value,
+        CompetitionState.APPEAL.value,
+    ):
         raise HTTPException(
-            status.HTTP_409_CONFLICT, "只有结果待发布状态可以发布结果，请先完成审查阶段迁移"
+            status.HTTP_409_CONFLICT,
+            "只有结果待发布、结果已发布或申诉阶段可以发布结果，请先完成审查阶段迁移",
         )
 
     rows = (
@@ -198,10 +325,24 @@ async def publish_results(
     if not rows:
         raise HTTPException(status.HTTP_409_CONFLICT, "尚未汇总成绩，不能发布")
 
+    active_rows = [r for r in rows if r.status != ResultStatus.WITHDRAWN.value]
+    if not active_rows:
+        raise HTTPException(status.HTTP_409_CONFLICT, "没有可发布的成绩记录")
+    newly_published = [
+        r for r in active_rows if r.status != ResultStatus.PUBLISHED.value
+    ]
+    if not newly_published:
+        raise HTTPException(status.HTTP_409_CONFLICT, "成绩已发布，不能重复发布")
+
+    previous_state = comp.state
     now = datetime.now(UTC)
-    for r in rows:
+    for r in newly_published:
         r.status = ResultStatus.PUBLISHED.value
         r.published_at = now
+
+    # 首次发布时同步推进生命周期（RESULT_PENDING → RESULT_PUBLISHED）
+    if comp.state == CompetitionState.RESULT_PENDING.value:
+        comp.state = CompetitionState.RESULT_PUBLISHED.value
 
     await audit.record(
         session,
@@ -209,9 +350,13 @@ async def publish_results(
         object_type="CompetitionResult",
         object_id=competition_id,
         actor=admin,
-        after={"published": len(rows)},
+        before={"state": previous_state},
+        after={
+            "published": len(newly_published),
+            "state": comp.state,
+        },
     )
-    for r in rows:
+    for r in newly_published:
         member_ids = (
             await session.execute(
                 select(TeamMember.user_id).where(TeamMember.team_id == r.team_id)
@@ -228,7 +373,66 @@ async def publish_results(
             ),
         )
     await session.flush()
-    return [ResultOut.model_validate(r) for r in rows]
+    return [ResultOut.model_validate(r) for r in active_rows]
+
+
+class WithdrawResultBody(BaseModel):
+    reason: str = Field(min_length=4, max_length=500)
+
+
+@router.post(
+    "/competitions/{competition_id}/results/{result_id}/withdraw",
+    response_model=ResultOut,
+    summary="撤下已发布成绩（FR-020）",
+)
+async def withdraw_result(
+    competition_id: str,
+    result_id: str,
+    payload: WithdrawResultBody,
+    session: AsyncSession = Depends(get_session),
+    admin: User = Depends(_admin),
+) -> ResultOut:
+    comp = await session.get(Competition, competition_id)
+    if comp is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "赛事不存在")
+    result = (
+        await session.execute(
+            select(CompetitionResult).where(
+                CompetitionResult.id == result_id,
+                CompetitionResult.competition_id == competition_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if result is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "成绩记录不存在")
+    if result.status != ResultStatus.PUBLISHED.value:
+        raise HTTPException(status.HTTP_409_CONFLICT, "只有已发布成绩可以撤下")
+
+    result.status = ResultStatus.WITHDRAWN.value
+    await audit.record(
+        session,
+        action=AuditAction.UPDATE,
+        object_type="CompetitionResult",
+        object_id=result.id,
+        actor=admin,
+        before={"status": ResultStatus.PUBLISHED.value},
+        after={"status": result.status},
+        reason=payload.reason,
+    )
+    member_ids = (
+        await session.execute(
+            select(TeamMember.user_id).where(TeamMember.team_id == result.team_id)
+        )
+    ).scalars().all()
+    await notify_users(
+        session,
+        recipient_ids=member_ids,
+        competition_id=competition_id,
+        title=f"成绩已撤下待复核：{comp.title}",
+        body=f"队伍「{result.team_name}」的成绩已由管理员撤下，原因：{payload.reason}",
+    )
+    await session.flush()
+    return ResultOut.model_validate(result)
 
 
 @router.get(

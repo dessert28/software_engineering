@@ -14,6 +14,7 @@ L2 深评只在边界带与候选上跑，默认 provider 为离线启发式，�
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import math
@@ -23,7 +24,7 @@ from typing import Protocol
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -53,8 +54,8 @@ from app.models import (
     User,
 )
 from app.services import audit
+from app.services.document_parse import parse_blob
 from app.services.rules import compute_total, parse_rubric
-from app.services.storage import get_storage
 
 # ───────────────────── 结构化输出契约 ─────────────────────
 
@@ -102,24 +103,14 @@ _SECTION_RE = re.compile(
 _FIGURE_RE = re.compile(r"图\s*\d+|Figure\s*\d+", flags=re.IGNORECASE)
 _FORMULA_RE = re.compile(r"\$[^$\n]+\$|^[^\n]{0,60}[=＝][^\n]{0,120}$", flags=re.MULTILINE)
 
-_PLAIN_TEXT_EXT = {".txt", ".md", ".csv", ".py", ".json", ".tex", ".log"}
-
-
 def read_extractable_text(blob: BlobObject, max_chars: int = 200_000) -> str:
-    """读取可直接提取的文本。PDF/DOCX 首版不做解析，返回空串并留给 L1 标记 OCR_REQUIRED。"""
-    name = (blob.original_name or "").lower()
-    ext = "." + name.rsplit(".", 1)[-1] if "." in name else ""
-    if ext not in _PLAIN_TEXT_EXT:
-        return ""
+    """提取正文：纯文本 / DOCX / PDF；扫描件或解析失败返回空串并交人工核实。"""
     try:
-        raw = get_storage().path_of(blob.storage_key).read_bytes()[: max_chars * 4]
-        for encoding in ("utf-8", "utf-16", "gb18030"):
-            try:
-                return raw.decode(encoding)[:max_chars]
-            except UnicodeDecodeError:
-                continue
-    except OSError:
+        result = parse_blob(blob, max_chars=max_chars)
+    except Exception:
         return ""
+    if result.status == "PARSED":
+        return result.text[:max_chars]
     return ""
 
 
@@ -331,6 +322,20 @@ class OpenAICompatibleProvider:
         return result
 
 
+_ai_semaphore: asyncio.Semaphore | None = None
+_ai_semaphore_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_ai_semaphore() -> asyncio.Semaphore:
+    """限制并发 L2 调用；事件循环变化（测试每个用例新 loop）时重建。"""
+    global _ai_semaphore, _ai_semaphore_loop
+    loop = asyncio.get_running_loop()
+    if _ai_semaphore is None or _ai_semaphore_loop is not loop:
+        _ai_semaphore = asyncio.Semaphore(max(1, int(settings.ai_max_concurrency)))
+        _ai_semaphore_loop = loop
+    return _ai_semaphore
+
+
 def get_provider() -> AIProvider:
     if settings.ai_provider == "openai_compatible":
         if not (settings.ai_base_url and settings.ai_api_key and settings.ai_model_name):
@@ -358,7 +363,12 @@ async def assess_version(
     rubric = parse_rubric(competition.rule_profile, RUBRIC_ITEMS)
     thresholds, rule_version = resolve_thresholds(competition)
     prompt_version = settings.ai_prompt_version
-    text = read_extractable_text(blob)
+    if version.parsed_text:
+        text = version.parsed_text[:200_000]
+    elif version.parse_status in ("OCR_REQUIRED", "FAILED", "UNSUPPORTED"):
+        text = ""
+    else:
+        text = read_extractable_text(blob)
     features, flags = extract_l1(text, blob.original_name)
     input_hash = compute_input_hash(version, blob, text, prompt_version, rule_version, thresholds)
 
@@ -401,24 +411,46 @@ async def assess_version(
         record.confidence = None
         record.dimension_json = None
     else:
-        try:
-            assessment = await get_provider().assess(text=text, rubric=rubric, flags=flags)
-            record.suggested_score = compute_total(
-                {d.code: d.score for d in assessment.dimensions}, rubric
+        today_start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        used_today = (
+            await session.execute(
+                select(func.count())
+                .select_from(AIReviewRecord)
+                .where(
+                    AIReviewRecord.status == AIReviewStatus.SUCCEEDED.value,
+                    AIReviewRecord.assessed_at.is_not(None),
+                    AIReviewRecord.assessed_at >= today_start,
+                    AIReviewRecord.id != record.id,
+                )
             )
-            record.confidence = assessment.confidence
-            record.dimension_json = json.dumps(
-                [d.model_dump(mode="json") for d in assessment.dimensions], ensure_ascii=False
-            )
-            record.evaluation_level = EvaluationLevel.L2.value
-            record.status = AIReviewStatus.SUCCEEDED.value
-        except (ValidationError, ValueError, httpx.HTTPError, KeyError, TypeError, json.JSONDecodeError) as exc:
-            # 强校验失败即降级：保留 L1 特征与风险标记，分数留空
-            record.status = AIReviewStatus.FAILED.value
-            record.error_message = f"L2 评估失败，转无 AI 参考模式：{exc}"[:500]
+        ).scalar_one()
+        if int(used_today) >= int(settings.ai_daily_budget):
+            record.status = AIReviewStatus.SKIPPED.value
+            record.level_reason = "今日 AI 预算已用尽，跳过 L2（无 AI 参考）"
             record.suggested_score = None
             record.confidence = None
             record.dimension_json = None
+        else:
+            try:
+                async with _get_ai_semaphore():
+                    assessment = await get_provider().assess(text=text, rubric=rubric, flags=flags)
+                record.suggested_score = compute_total(
+                    {d.code: d.score for d in assessment.dimensions}, rubric
+                )
+                record.confidence = assessment.confidence
+                record.dimension_json = json.dumps(
+                    [d.model_dump(mode="json") for d in assessment.dimensions],
+                    ensure_ascii=False,
+                )
+                record.evaluation_level = EvaluationLevel.L2.value
+                record.status = AIReviewStatus.SUCCEEDED.value
+            except (ValidationError, ValueError, httpx.HTTPError, KeyError, TypeError, json.JSONDecodeError) as exc:
+                # 强校验失败即降级：保留 L1 特征与风险标记，分数留空
+                record.status = AIReviewStatus.FAILED.value
+                record.error_message = f"L2 评估失败，转无 AI 参考模式：{exc}"[:500]
+                record.suggested_score = None
+                record.confidence = None
+                record.dimension_json = None
 
     record.assessed_at = now
     await session.flush()

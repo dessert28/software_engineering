@@ -4,16 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
-from app.core.constants import AuditAction, CompetitionState, Role
+from app.core.constants import AuditAction, CompetitionState, Role, SubmissionStatus
 from app.core.deps import get_current_user, require_roles
 from app.db.session import get_session
 from app.models import (
@@ -23,11 +25,13 @@ from app.models import (
     Enrollment,
     ProblemAttachment,
     ProblemSet,
+    RuleProfile,
     Submission,
     Team,
     User,
 )
 from app.schemas import (
+    COMPETITION_TIME_FIELDS,
     AdminSubmissionItem,
     AnnouncementCreate,
     AnnouncementOut,
@@ -40,6 +44,8 @@ from app.schemas import (
     ProblemUpdate,
     TransitionOut,
     TransitionRequest,
+    validate_competition_times,
+    validate_team_size_range,
 )
 from app.services import audit
 from app.services.notify import notify_users
@@ -48,6 +54,7 @@ from app.services.rules import (
     allowed_next_states,
     validate_transition,
 )
+from app.services.scheduler import auto_advance_due
 from app.services.storage import get_storage
 
 router = APIRouter(prefix="/competitions", tags=["赛事"])
@@ -81,6 +88,27 @@ def _ensure_not_archived(comp: Competition) -> None:
         raise HTTPException(status.HTTP_409_CONFLICT, "已归档赛事不可修改")
 
 
+def _announcement_visible(ann: Announcement, user: User) -> bool:
+    """公告可见范围：ALL / 逗号分隔角色代码 / STUDENT(组长+队员) / PARTICIPANTS。"""
+    if user.role == Role.ADMIN.value:
+        return True
+    raw = (ann.visible_to or "ALL").strip().upper()
+    tokens = {t.strip() for t in raw.replace(";", ",").split(",") if t.strip()}
+    if not tokens or "ALL" in tokens:
+        return True
+    if "STUDENT" in tokens or "PARTICIPANTS" in tokens:
+        tokens |= {Role.CAPTAIN.value, Role.MEMBER.value}
+    return user.role in tokens
+
+
+class PauseBody(BaseModel):
+    reason: str = Field(min_length=2, max_length=500)
+
+
+class ResumeBody(BaseModel):
+    reason: str | None = Field(default=None, max_length=500)
+
+
 async def _release_blob_ref(session: AsyncSession, blob_id: str) -> None:
     blob = await session.get(BlobObject, blob_id)
     if blob is not None and blob.ref_count > 0:
@@ -91,6 +119,9 @@ async def _release_blob_ref(session: AsyncSession, blob_id: str) -> None:
 @router.get("", response_model=list[CompetitionOut], summary="赛事列表")
 async def list_competitions(
     state: CompetitionState | None = Query(default=None),
+    q: str | None = Query(default=None, max_length=100),
+    limit: int | None = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> list[CompetitionOut]:
@@ -99,8 +130,27 @@ async def list_competitions(
         stmt = stmt.where(Competition.state != CompetitionState.DRAFT.value)
     if state is not None:
         stmt = stmt.where(Competition.state == state.value)
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        stmt = stmt.where(Competition.title.like(like) | Competition.edition.like(like))
+    if offset:
+        stmt = stmt.offset(offset)
+    if limit is not None:
+        stmt = stmt.limit(limit)
     rows = (await session.execute(stmt)).scalars().all()
     return [CompetitionOut.model_validate(c) for c in rows]
+
+
+@router.post(
+    "/auto-advance",
+    response_model=list[dict[str, str]],
+    summary="自动推进到期的赛事状态（FR-002）",
+)
+async def auto_advance_competitions(
+    session: AsyncSession = Depends(get_session),
+    _admin: User = Depends(_admin),
+) -> list[dict[str, str]]:
+    return await auto_advance_due(session)
 
 
 @router.post("", response_model=CompetitionOut, status_code=201, summary="创建赛事（草稿）")
@@ -109,9 +159,13 @@ async def create_competition(
     session: AsyncSession = Depends(get_session),
     admin: User = Depends(_admin),
 ) -> CompetitionOut:
+    if payload.rule_profile_id is not None:
+        profile = await session.get(RuleProfile, payload.rule_profile_id)
+        if profile is None:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "规则档案不存在")
+
     comp = Competition(
-        **payload.model_dump(exclude={"registration_opens_at"}),
-        registration_opens_at=payload.registration_opens_at,
+        **payload.model_dump(),
         state=CompetitionState.DRAFT.value,
         created_by=admin.id,
     )
@@ -154,6 +208,24 @@ async def update_competition(
     changes = payload.model_dump(exclude_unset=True)
     if not changes:
         return CompetitionOut.model_validate(comp)
+
+    if "rule_profile_id" in changes and changes["rule_profile_id"] is not None:
+        profile = await session.get(RuleProfile, changes["rule_profile_id"])
+        if profile is None:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, "规则档案不存在")
+
+    # 合并后的整体校验：部分更新也不能把时间顺序或人数范围改坏。
+    try:
+        min_size = changes.get("min_team_size", comp.min_team_size)
+        max_size = changes.get("max_team_size", comp.max_team_size)
+        validate_team_size_range(min_size, max_size)
+        time_values = {field: getattr(comp, field) for field in COMPETITION_TIME_FIELDS}
+        time_values.update(
+            {field: changes[field] for field in COMPETITION_TIME_FIELDS if field in changes}
+        )
+        validate_competition_times(time_values)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
 
     before = {k: getattr(comp, k) for k in changes}
     for k, v in changes.items():
@@ -211,10 +283,28 @@ async def transition(
 ) -> TransitionOut:
     comp = await _get_competition(session, competition_id)
     current = CompetitionState(comp.state)
+    if comp.is_paused and payload.target is not CompetitionState.ARCHIVED:
+        raise HTTPException(status.HTTP_409_CONFLICT, "赛事已暂停，请先恢复后再迁移状态")
 
     validate_transition(current, payload.target, payload.reason)
 
     comp.state = payload.target.value
+    locked_count = 0
+    if payload.target is CompetitionState.SUBMISSION_CLOSED:
+        # 进入提交截止阶段时，把所有已提交作品锁定，防止后续再改动。
+        subs = (
+            await session.execute(
+                select(Submission)
+                .join(Enrollment, Submission.enrollment_id == Enrollment.id)
+                .where(
+                    Enrollment.competition_id == comp.id,
+                    Submission.status == SubmissionStatus.SUBMITTED.value,
+                )
+            )
+        ).scalars().all()
+        for sub in subs:
+            sub.status = SubmissionStatus.LOCKED.value
+            locked_count += 1
     await audit.record(
         session,
         action=AuditAction.TRANSITION,
@@ -222,7 +312,7 @@ async def transition(
         object_id=comp.id,
         actor=admin,
         before={"state": current.value},
-        after={"state": payload.target.value},
+        after={"state": payload.target.value, "locked_submissions": locked_count},
         reason=payload.reason,
     )
     await session.flush()
@@ -231,6 +321,65 @@ async def transition(
         previous_state=current,
         allowed_next=allowed_next_states(payload.target),
     )
+
+
+@router.post("/{competition_id}/pause", response_model=CompetitionOut, summary="暂停赛事（FR-002）")
+async def pause_competition(
+    competition_id: str,
+    payload: PauseBody,
+    session: AsyncSession = Depends(get_session),
+    admin: User = Depends(_admin),
+) -> CompetitionOut:
+    comp = await _get_competition(session, competition_id)
+    if comp.state == CompetitionState.ARCHIVED.value:
+        raise HTTPException(status.HTTP_409_CONFLICT, "已归档赛事不可暂停")
+    if comp.state == CompetitionState.DRAFT.value:
+        raise HTTPException(status.HTTP_409_CONFLICT, "草稿赛事尚未发布，无需暂停")
+    if comp.is_paused:
+        raise HTTPException(status.HTTP_409_CONFLICT, "赛事已处于暂停状态")
+    comp.is_paused = True
+    comp.paused_at = datetime.now(UTC)
+    comp.pause_reason = payload.reason.strip()
+    await audit.record(
+        session,
+        action=AuditAction.PAUSE,
+        object_type="Competition",
+        object_id=comp.id,
+        actor=admin,
+        before={"is_paused": False},
+        after={"is_paused": True, "state": comp.state},
+        reason=comp.pause_reason,
+    )
+    await session.flush()
+    return CompetitionOut.model_validate(comp)
+
+
+@router.post("/{competition_id}/resume", response_model=CompetitionOut, summary="恢复已暂停赛事（FR-002）")
+async def resume_competition(
+    competition_id: str,
+    payload: ResumeBody | None = None,
+    session: AsyncSession = Depends(get_session),
+    admin: User = Depends(_admin),
+) -> CompetitionOut:
+    comp = await _get_competition(session, competition_id)
+    if not comp.is_paused:
+        raise HTTPException(status.HTTP_409_CONFLICT, "赛事当前未暂停")
+    comp.is_paused = False
+    paused_at = comp.paused_at
+    comp.paused_at = None
+    comp.pause_reason = None
+    await audit.record(
+        session,
+        action=AuditAction.RESUME,
+        object_type="Competition",
+        object_id=comp.id,
+        actor=admin,
+        before={"is_paused": True, "paused_at": paused_at},
+        after={"is_paused": False, "state": comp.state},
+        reason=payload.reason if payload else None,
+    )
+    await session.flush()
+    return CompetitionOut.model_validate(comp)
 
 
 # ───────────────────── 公告（FR-004）─────────────────────
@@ -258,11 +407,12 @@ async def create_announcement(
         actor=admin,
         after={"title": ann.title},
     )
-    recipient_ids = (
+    recipients = (
         await session.execute(
-            select(User.id).where(User.is_active.is_(True), User.role != Role.ADMIN.value)
+            select(User).where(User.is_active.is_(True), User.role != Role.ADMIN.value)
         )
     ).scalars().all()
+    recipient_ids = [u.id for u in recipients if _announcement_visible(ann, u)]
     await notify_users(
         session,
         recipient_ids=recipient_ids,
@@ -281,15 +431,17 @@ async def create_announcement(
 async def list_announcements(
     competition_id: str,
     session: AsyncSession = Depends(get_session),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ) -> list[AnnouncementOut]:
+    await _get_competition(session, competition_id)
     stmt = (
         select(Announcement)
         .where(Announcement.competition_id == competition_id, Announcement.is_withdrawn.is_(False))
         .order_by(Announcement.created_at.desc())
     )
     rows = (await session.execute(stmt)).scalars().all()
-    return [AnnouncementOut.model_validate(a) for a in rows]
+    visible = [a for a in rows if _announcement_visible(a, user)]
+    return [AnnouncementOut.model_validate(a) for a in visible]
 
 
 @router.post(
@@ -630,6 +782,10 @@ async def download_problem_attachment(
 )
 async def list_competition_submissions(
     competition_id: str,
+    submission_status: SubmissionStatus | None = Query(default=None, alias="status"),
+    q: str | None = Query(default=None, max_length=100),
+    limit: int | None = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     session: AsyncSession = Depends(get_session),
     _admin: User = Depends(_admin),
 ) -> list[AdminSubmissionItem]:
@@ -642,6 +798,15 @@ async def list_competition_submissions(
         .options(selectinload(Submission.versions))
         .order_by(Submission.submitted_at.desc(), Submission.created_at.desc())
     )
+    if submission_status is not None:
+        stmt = stmt.where(Submission.status == submission_status.value)
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        stmt = stmt.where(Team.name.like(like) | Team.school.like(like))
+    if offset:
+        stmt = stmt.offset(offset)
+    if limit is not None:
+        stmt = stmt.limit(limit)
     rows = (await session.execute(stmt)).all()
     return [
         AdminSubmissionItem(

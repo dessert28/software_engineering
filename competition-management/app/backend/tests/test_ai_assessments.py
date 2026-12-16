@@ -472,3 +472,23 @@ async def test_missing_task_and_escalation_returns_404(
         headers=admin_headers,
     )
     assert patch.status_code == 404
+
+
+async def test_daily_budget_zero_skips_l2(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    ai_data: dict[str, str],
+    monkeypatch,
+) -> None:
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "ai_daily_budget", 0)
+    resp = await client.post(
+        f"/api/competitions/{ai_data['competition_id']}/ai/assess",
+        headers=admin_headers,
+    )
+    assert resp.status_code == 200, resp.text
+    records = resp.json()["records"]
+    assert records
+    assert all(r["status"] == "SKIPPED" for r in records)
+    assert all(r["suggested_score"] is None for r in records)

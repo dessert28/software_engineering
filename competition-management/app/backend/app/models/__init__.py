@@ -97,6 +97,12 @@ class Competition(Base, TimestampMixin):
     submission_closes_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     review_closes_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     result_publishes_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    appeal_opens_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    appeal_closes_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # 暂停：保留当前生命周期状态，暂停期间禁止状态迁移与业务操作
+    is_paused: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    pause_reason: Mapped[str | None] = mapped_column(Text)
 
     max_team_size: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
     min_team_size: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
@@ -234,6 +240,7 @@ class TeamMember(Base, TimestampMixin):
         String(20), default=TeamMemberRole.MEMBER.value, nullable=False
     )
     contact: Mapped[str | None] = mapped_column(String(120))
+    confirmed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     team: Mapped["Team"] = relationship(back_populates="members")
     user: Mapped["User"] = relationship(back_populates="memberships")
@@ -359,6 +366,12 @@ class SubmissionVersion(Base, TimestampMixin):
     blob_id: Mapped[str] = mapped_column(ForeignKey("blob_objects.id"), nullable=False)
     note: Mapped[str | None] = mapped_column(Text)
     uploaded_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    # 文档解析结果（FR-009）：正文可在线核对、AI 预评级复用，扫描件转 OCR 队列
+    parse_status: Mapped[str] = mapped_column(
+        String(24), default="NOT_PARSED", nullable=False, index=True
+    )
+    parse_method: Mapped[str | None] = mapped_column(String(20))
+    parsed_text: Mapped[str | None] = mapped_column(Text)
 
     submission: Mapped["Submission"] = relationship(back_populates="versions")
     blob: Mapped["BlobObject"] = relationship()
@@ -377,6 +390,10 @@ class SubmissionVersion(Base, TimestampMixin):
     def md5(self) -> str | None:
         b = self.__dict__.get("blob")
         return b.md5 if b is not None else None
+
+    @property
+    def parsed_chars(self) -> int:
+        return len(self.parsed_text or "")
 
     # 六条强制唯一约束之一
     __table_args__ = (
@@ -499,6 +516,22 @@ class Appeal(Base, TimestampMixin):
     handled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (UniqueConstraint("appeal_no", name="uq_appeal_no"),)
+
+
+class AppealAttachment(Base, TimestampMixin):
+    """申诉证据附件：复用内容寻址的 blob 存储。"""
+
+    __tablename__ = "appeal_attachments"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    appeal_id: Mapped[str] = mapped_column(
+        ForeignKey("appeals.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    blob_id: Mapped[str] = mapped_column(ForeignKey("blob_objects.id"), nullable=False)
+    display_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    file_size: Mapped[int] = mapped_column(Integer, nullable=False)
+    mime_type: Mapped[str | None] = mapped_column(String(120))
+    uploaded_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
 
 
 # ─────────────── 17. AuditLog（只 INSERT）───────────────
@@ -651,6 +684,10 @@ class Notification(Base, TimestampMixin):
         String(20), default=NotificationStatus.SENT.value, nullable=False, index=True
     )
     channel: Mapped[str] = mapped_column(String(20), default="IN_APP", nullable=False)
+    scheduled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_error: Mapped[str | None] = mapped_column(Text)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     read_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
@@ -777,3 +814,100 @@ class RevisionIssue(Base, TimestampMixin):
     handled_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
 
     review: Mapped["RevisionReview"] = relationship()
+
+
+# ─────────────── 24. OcrTask（文档解析 OCR 队列）───────────────
+class OcrTask(Base, TimestampMixin):
+    """扫描件/不可提取文档的 OCR 队列任务（FR-009）。"""
+
+    __tablename__ = "ocr_tasks"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    version_id: Mapped[str] = mapped_column(
+        ForeignKey("submission_versions.id", ondelete="CASCADE"), nullable=False, unique=True
+    )
+    competition_id: Mapped[str] = mapped_column(
+        ForeignKey("competitions.id"), nullable=False, index=True
+    )
+    submission_id: Mapped[str] = mapped_column(
+        ForeignKey("submissions.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    status: Mapped[str] = mapped_column(
+        String(20), default="PENDING", nullable=False, index=True
+    )
+    reason: Mapped[str | None] = mapped_column(Text)
+    extracted_text: Mapped[str | None] = mapped_column(Text)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    engine: Mapped[str | None] = mapped_column(String(40))
+    handled_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    handled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class BackgroundJob(Base, TimestampMixin):
+    """持久化后台任务队列：多 worker 通过状态条件更新原子抢占任务。"""
+
+    __tablename__ = "background_jobs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    kind: Mapped[str] = mapped_column(String(60), nullable=False, index=True)
+    payload_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    status: Mapped[str] = mapped_column(
+        String(20), default="PENDING", nullable=False, index=True
+    )
+    priority: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    max_attempts: Mapped[int] = mapped_column(Integer, default=3, nullable=False)
+    run_after: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=_now, nullable=False, index=True
+    )
+    locked_by: Mapped[str | None] = mapped_column(String(80))
+    locked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(Text)
+    result_json: Mapped[str | None] = mapped_column(Text)
+
+
+class RefreshToken(Base, TimestampMixin):
+    """刷新令牌（只存哈希，支持轮换与撤销）。"""
+
+    __tablename__ = "refresh_tokens"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    user_id: Mapped[str] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class RevokedToken(Base):
+    """已登出的访问令牌 jti 黑名单（保留到原令牌过期即可清理）。"""
+
+    __tablename__ = "revoked_tokens"
+
+    jti: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    revoked_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=lambda: datetime.now(UTC), nullable=False
+    )
+
+
+# ─────────────── 25. ResultRevision（FR-019 汇总修订历史）───────────────
+class ResultRevision(Base, TimestampMixin):
+    """每次成绩汇总留一份不可变快照，重复汇总产生修订版本。"""
+
+    __tablename__ = "result_revisions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    competition_id: Mapped[str] = mapped_column(
+        ForeignKey("competitions.id"), nullable=False, index=True
+    )
+    revision_no: Mapped[int] = mapped_column(Integer, nullable=False)
+    snapshot_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    reason: Mapped[str | None] = mapped_column(Text)
+    created_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+
+    __table_args__ = (
+        UniqueConstraint("competition_id", "revision_no", name="uq_result_revision_no"),
+    )

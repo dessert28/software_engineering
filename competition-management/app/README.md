@@ -37,9 +37,9 @@ app/
 │   │   ├── main.py         # FastAPI 应用入口
 │   │   ├── core/           # 配置、安全、依赖注入
 │   │   ├── db/             # 引擎、会话、种子数据
-│   │   ├── models/         # SQLAlchemy 模型（17 个业务对象）
+│   │   ├── models/         # SQLAlchemy 模型（30+ 张业务表）
 │   │   ├── schemas/        # Pydantic v2 模型
-│   │   ├── routers/        # 按业务域分路由（7 个）
+│   │   ├── routers/        # 按业务域分路由（17 个）
 │   │   └── services/       # 业务规则（生命周期、存储、审计）
 │   ├── scripts/
 │   │   └── cold_start_check.py   # 冷启动自检
@@ -50,7 +50,7 @@ app/
         ├── api/client.ts   # 唯一碰 fetch 的地方
         ├── components/     # 布局与登录态
         ├── lib/labels.ts   # 枚举中文映射
-        └── pages/          # 6 个页面
+        └── pages/          # 17 个页面
 ```
 
 ---
@@ -141,7 +141,7 @@ cd app\backend
 
 ## 接口总览
 
-7 个路由模块，共 **33 个端点**：
+当前实际为 **18 个路由模块、117 条路径、137 个操作**（按 `/openapi.json` 实测）。初版模块表如下，另已新增 `users`（账号管理与改密）、`rule_profiles`（规则档案版本）、`ocr`（OCR 队列）、`jobs`（后台任务）及 P1/P2 模块：
 
 | 模块 | 前缀 | 端点数 | 职责 |
 |---|---|---|---|
@@ -201,9 +201,33 @@ cd app\backend
 | 结果查看 | FR-021 | `GET /api/competitions/{id}/results` |
 | 审计日志 | FR-024 | `GET /api/audit` + 各写操作自动留痕 |
 
-### P1/P2 未做
+### P1/P2 已补齐（本轮补全）
 
-FR-005（通知）、FR-017（评审异常处理）、FR-018（复核）、FR-022/023（申诉）、FR-025（导出归档）、FR-026（统计）、FR-027（协作空间）、FR-028（版本复审）。
+| 功能 | FR | 说明 |
+|---|---|---|
+| 通知中心 + 定时发送 + 外部通道 | FR-005 | 一对一/按角色广播；`EMAIL` 走 SMTP、`WEBHOOK` 走可配置网关；`scheduled_at` 未来时间置 `PENDING`，到期由 `/notifications/dispatch` 或收件箱读取惰性派发；失败记录 `attempts/last_error` 并支持 `/notifications/{id}/retry` |
+| 文档解析与 OCR 队列 | FR-009 | 上传版本时提取纯文本/DOCX（zip+XML）/PDF（pypdf）正文并回写 `parse_status/parse_method/parsed_text`；扫描件或旧版 `.doc` 进入 `ocr_tasks` 并自动入队后台 OCR；管理员仍可人工回填/失败/重试 |
+| 真实 OCR 引擎 | FR-009 | 可切换 OCR 引擎：Windows 内置 OCR（`win_ocr`，PowerShell+WinRT 内存流识别 PDF/图片）、RapidOCR（`pip install -e ".[ocr]"`）、Tesseract、HTTP OCR 服务；`OCR_ENGINE=auto` 自动探测 |
+| 持久化后台任务队列 | — | `background_jobs` 表 + `services/jobs.py`（原子抢占、重试指数退避、最终失败回调、任务 API `/jobs`）与 `scripts/worker.py` 常驻 worker；上传扫描件/OCR 重试自动入队 `OCR_EXTRACT` 并在 worker 中回填版本正文 |
+| 列表分页与搜索 | FR-001～FR-028 | 赛事/队伍/报名/提交/评审任务/通知/申诉/导出/归档/审计支持 `q`、`limit`、`offset`（及状态筛选），保持返回数组兼容既有前端 |
+| Alembic 数据库迁移 | FR-002 | `alembic.ini` + `migrations/` 基线迁移覆盖全部表；`AUTO_MIGRATE=true` 时启动执行 `upgrade head`；`scripts/migrate.py` 与 `alembic` CLI 可用 |
+| 申诉与复核 | FR-022/023 | 申诉窗口时间校验、证据附件上传/下载、终局裁决（ACCEPTED/REJECTED/WITHDRAWN 不可二次改判）、裁决通知 |
+| 评审异常与复核 | FR-017/018 | 替换/延期/人工处理；复核结论 `revised_total` 已进入成绩汇总（不改原始评分），汇总产生 `ResultRevision` 修订历史 |
+| 导出与归档 | FR-025 | 归档写入真实 JSON 快照到存储并提供管理员下载；导出 CSV/JSON |
+| 统计 | FR-026 | 赛事统计（管理员/教师范围）与平台概览，新增按专家维度评审进度 |
+| 协作与版本复审 | FR-027/028 | 队内协作备注、版本复审问题闭环 |
+| 账号与规则配置 | FR-003/007 | `/users` 管理员创建教师/管理员/评审账号、停用、个人资料与改密；`/rule-profiles` 版本化评分维度/汇总策略/AI 阈值并绑定赛事；时间窗顺序校验 |
+| 流程补全 | FR-007/008/011 | 队伍改名、移除成员、转让队长；`NEEDS_INFO` 补充材料后重新提交报名；管理员逾期/窗口外特批提交（必填原因并审计） |
+| 暂停与时间推进 | FR-002/003 | `POST /competitions/{id}/pause|resume` 暂停/恢复（暂停期间禁止迁移、报名、上传、评审）；`POST /competitions/auto-advance` 按时间节点自动推进到期状态；`POST /competitions/{id}/review-reminders` 向逾期/待办专家发送提醒 |
+| 公告可见范围 | FR-004 | `visible_to` 支持 `ALL`、角色代码、`STUDENT/PARTICIPANTS` 组合；列表按角色过滤，自动通知也只发给目标人群 |
+| 成绩发布闭环 | FR-019/020/022 | 发布自动推进到 `RESULT_PUBLISHED`、防止重复发布；新增成绩撤下接口；APPEAL `ACCEPTED` 自动撤下原成绩并通知，可在 `RESULT_PUBLISHED/APPEAL` 阶段重新汇总发布 |
+| 提交与版本补全 | FR-009/010/011 | 上传新增声明 MIME 类型校验；新增版本回退 `activate` 接口（自动作废旧校审）；进入 `SUBMISSION_CLOSED` 自动锁定已提交作品为 `LOCKED` |
+| 评审异常/复核通知 | FR-017/018 | 异常替换/延期通知对应专家；复核结论通知原专家与参赛队 |
+| 账号安全 | FR-024/NFR | 登录返回 `refresh_token` 并支持轮换（旧令牌复用即失效）；`POST /auth/logout` 吊销访问令牌 jti 与刷新令牌；登录失败次数限流 429 + Retry-After；注册/改密/创建账号强制密码复杂度 |
+| 队伍能力补全 | FR-006/007 | `POST /teams/join` 凭邀请码加入队伍（校验报名期/人数上限/重复）；指导教师添加后需本人 `confirm-advisor` 确认绑定并通知队长 |
+| 导出与归档恢复 | FR-025 | `data_kind=ALL + export_format=ZIP` 生成含 6 类 CSV + manifest.json 的 ZIP 归档包；`archive/{id}/restore` 从快照恢复为新的草稿赛事副本（队伍/成员/报名/提交/版本/任务/评分/成绩/申诉映射重建） |
+| 统计增强 | FR-026 | 赛事统计支持 `start_at/end_at` 时间范围过滤，新增成绩分段分布 `score_distribution` 与按学校分布 `by_school` |
+| CI | — | 新增 `.github/workflows/ci.yml`：后端 pytest + ruff、前端 tsc + vite build |
 
 ---
 
@@ -250,15 +274,51 @@ cd app\backend
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-当前 **110 个测试全绿**，分五层：
+当前 **259 个测试函数**（25 个测试文件），覆盖规则、全链路集成、匿名性对抗、契约回归、存储、AI 预评级、学校审核、申诉、通知、统计、导出、协作、账号/规则、文档解析/OCR、外部通知、分页搜索、Alembic 迁移、暂停/自动推进、公告可见性、成绩发布/申诉联动、令牌安全、队伍邀请/导师确认、导出恢复与后台任务队列：
 
 | 文件 | 测什么 | 数量 |
 |---|---|---|
-| `tests/test_rules.py` | 纯函数层：状态机、加权计算、聚合策略、并列名次、细则契约 | 26 |
-| `tests/test_flow.py` | 全链路集成：走真实 HTTP 请求，覆盖正向流程与 403/409/415/422 负向边界 | 40 |
+| `tests/test_rules.py` | 纯函数层：状态机、加权计算、聚合策略、并列名次、细则契约 | 25 |
+| `tests/test_flow.py` | 全链路集成：走真实 HTTP 请求，覆盖正向流程与 403/409/415/422 负向边界 | 41 |
 | `tests/test_anonymity.py` | 匿名评审的**对抗性**边界：专家之间的越权、身份反推、评分不可变 | 10 |
-| `tests/test_contract.py` | 回归基线：12 状态、权重合计 100、AI 不进加权、匿名 schema 无身份字段 | 24 |
+| `tests/test_contract.py` | 回归基线：12 状态、权重合计 100、AI 不进加权、匿名 schema 无身份字段 | 21 |
 | `tests/test_storage.py` | 存储层：流式写入、超限清理、md5 去重 | 10 |
+| `tests/test_completion.py` | 账号与改密、规则档案、复核进汇总、归档快照、申诉附件/窗口、特批提交、队伍维护、专家进度、定时通知 | 13 |
+| `tests/test_document_ocr.py` | DOCX/PDF 文本提取、扫描件入 OCR 队列、OCR 回填/失败/重试、旧版 .doc | 3 |
+| `tests/test_notifications_external.py` | EMAIL/WEBHOOK 失败记录、定时外部通知派发、重试成功、非法通道 | 3 |
+| `tests/test_pagination.py` | 赛事/通知/审计/提交/评审任务/报名列表的分页、搜索与状态筛选 | 3 |
+| `tests/test_migrations.py` | Alembic baseline 在空库升级出全部表与新增列且幂等 | 1 |
+| `tests/test_next_completion.py` | 暂停/恢复、自动推进、公告可见性、评审提醒/替换/复核通知、发布去重与撤下、申诉联动重算、MIME/版本回退/LOCKED | 7 |
+| `tests/test_auth_security.py` | refresh 轮换与复用拒绝、登出吊销、登录限流、密码强度策略 | 4 |
+| `tests/test_teams_export_stats.py` | 邀请码加入/容量、导师确认绑定、ZIP 归档包、归档恢复副本、统计时间范围/分布 | 4 |
+| `tests/test_jobs_ocr.py` | 持久化队列成功/重试/任务 API、Windows 真实 OCR 后台识别回填、引擎禁用失败与重试恢复 | 3 |
+| 其余模块测试 | AI 预评级、学校审核、申诉、通知、统计、导出、协作、评审运营、演示闭环 | 111 |
+
+### 后台任务 worker 与 OCR 引擎
+
+```powershell
+cd app\backend
+# 处理当前队列后退出
+.\.venv\Scripts\python.exe scripts\worker.py --once
+# 常驻轮询（生产建议作为独立进程/服务启动）
+.\.venv\Scripts\python.exe scripts\worker.py
+```
+
+- 任务 API（管理员）：`GET /api/jobs`、`POST /api/jobs/run-once`、`POST /api/jobs/{id}/retry`。
+- OCR 引擎选择：`OCR_ENGINE=auto|win_ocr|rapidocr|tesseract|http|disabled`；Windows 环境零依赖使用系统 OCR；其他环境可 `pip install -e ".[ocr]"` 使用 RapidOCR + PyMuPDF，或配置 `OCR_HTTP_URL` 接入远程 OCR 服务。
+- 上传的扫描件/解析失败文件会自动创建 `OcrTask` 并入队 `OCR_EXTRACT`，worker 识别成功后回填 `SubmissionVersion.parsed_text/parse_status/parse_method=ocr`，AI 预评级直接复用。
+
+### 数据库迁移（Alembic）
+
+```powershell
+cd app\backend
+.\.venv\Scripts\python.exe scripts\migrate.py upgrade head
+# 或：.\.venv\Scripts\alembic.exe upgrade head
+```
+
+- 基线迁移位于 `migrations/versions/*_baseline_schema.py`，覆盖当前全部表与新列。
+- 已有开发库（由 `create_all` 建出、无 `alembic_version`）首次接入先确认结构与基线一致，再执行 `python scripts/migrate.py stamp head`。
+- 环境变量 `AUTO_MIGRATE=true` 时，应用启动执行 `alembic upgrade head`；默认仍保留 `create_all` 以便单机零配置启动。
 
 集成测试用独立临时 SQLite，不碰开发库。覆盖的边界包括：
 

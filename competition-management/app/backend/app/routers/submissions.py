@@ -9,6 +9,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
@@ -16,6 +17,9 @@ from sqlalchemy.orm import selectinload
 from app.core.config import settings
 from app.core.constants import (
     AuditAction,
+    CompetitionState,
+    OcrStatus,
+    ParseStatus,
     Role,
     SchoolReviewStatus,
     SubmissionStatus,
@@ -27,6 +31,7 @@ from app.models import (
     BlobObject,
     Competition,
     Enrollment,
+    OcrTask,
     Submission,
     SubmissionVersion,
     Team,
@@ -35,8 +40,17 @@ from app.models import (
 )
 from app.schemas import SchoolReviewDecision, SchoolReviewQueueItem, SubmissionOut, VersionOut
 from app.services import audit
+from app.services.document_parse import parse_blob
+from app.services.job_handlers import OCR_EXTRACT
+from app.services.jobs import enqueue
 from app.services.notify import notify_users
-from app.services.rules import ensure_submittable, ensure_version_before_deadline, is_submission_open
+from app.services.upload_policy import validate_content_type
+from app.services.rules import (
+    ensure_not_paused,
+    ensure_submittable,
+    ensure_version_before_deadline,
+    is_submission_open,
+)
 from app.services.storage import get_storage
 
 router = APIRouter(prefix="/submissions", tags=["作品提交"])
@@ -268,6 +282,10 @@ async def upload_version(
             status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             f"不支持的文件类型 {ext}，允许：{', '.join(sorted(settings.allowed_extensions))}",
         )
+    try:
+        validate_content_type(ext, file.content_type)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, str(exc)) from exc
 
     storage = get_storage()
     storage_key = f"{uuid.uuid4().hex}{ext}"
@@ -332,6 +350,24 @@ async def upload_version(
     await session.flush()
     await session.refresh(version, ["blob"])
 
+    # 文档解析：提取正文供人工核对与 AI 预评级复用；扫描件/失败件进 OCR 队列。
+    parse_result = await asyncio.to_thread(parse_blob, blob)
+    version.parse_status = parse_result.status
+    version.parse_method = parse_result.method
+    version.parsed_text = parse_result.text or None
+    if parse_result.status in (ParseStatus.OCR_REQUIRED.value, ParseStatus.FAILED.value):
+        ocr_task = OcrTask(
+            version_id=version.id,
+            competition_id=comp.id,
+            submission_id=submission_id,
+            status=OcrStatus.PENDING.value,
+            reason=parse_result.reason,
+        )
+        session.add(ocr_task)
+        await session.flush()
+        # 自动入队后台 OCR 任务；worker 消费后回填版本正文
+        await enqueue(session, OCR_EXTRACT, {"ocr_task_id": ocr_task.id})
+
     sub.current_version_id = version.id
     # 防篡改：一旦上传新版本，旧版本的学校审核结论自动失效，必须重新送校审
     if sub.school_review_status != SchoolReviewStatus.NOT_SUBMITTED.value:
@@ -348,6 +384,69 @@ async def upload_version(
         after={"submission_id": submission_id, "version_no": next_no, "md5": md5, "size": size},
     )
     return VersionOut.model_validate(version)
+
+
+@router.post(
+    "/{submission_id}/versions/{version_id}/activate",
+    response_model=SubmissionOut,
+    summary="切换当前提交版本（FR-010）",
+)
+async def activate_version(
+    submission_id: str,
+    version_id: str,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(get_current_user),
+) -> SubmissionOut:
+    sub = await _load_submission(session, submission_id)
+    await _ensure_allowed(session, sub, user)
+    enr = await session.get(Enrollment, sub.enrollment_id)
+    assert enr is not None
+    comp = await session.get(Competition, enr.competition_id)
+    assert comp is not None
+    ensure_version_before_deadline(comp)
+    if sub.status in (SubmissionStatus.SUBMITTED.value, SubmissionStatus.LOCKED.value):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "作品已提交或锁定，不能切换当前版本"
+        )
+    version = (
+        await session.execute(
+            select(SubmissionVersion).where(
+                SubmissionVersion.id == version_id,
+                SubmissionVersion.submission_id == submission_id,
+            )
+        )
+    ).scalar_one_or_none()
+    if version is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "提交版本不存在")
+    if sub.current_version_id == version.id:
+        return SubmissionOut.model_validate(await _load_submission(session, submission_id))
+
+    before = {
+        "current_version_id": sub.current_version_id,
+        "school_review_status": sub.school_review_status,
+    }
+    sub.current_version_id = version.id
+    # 切换版本视同变更送审版本，旧校审结论失效
+    if sub.school_review_status != SchoolReviewStatus.NOT_SUBMITTED.value:
+        sub.school_review_status = SchoolReviewStatus.NOT_SUBMITTED.value
+        sub.school_reviewed_version_id = None
+        sub.school_review_requested_at = None
+    await audit.record(
+        session,
+        action=AuditAction.UPDATE,
+        object_type="Submission",
+        object_id=sub.id,
+        actor=user,
+        before=before,
+        after={
+            "current_version_id": sub.current_version_id,
+            "version_no": version.version_no,
+            "school_review_status": sub.school_review_status,
+        },
+        reason="切换当前提交版本",
+    )
+    await session.flush()
+    return SubmissionOut.model_validate(await _load_submission(session, submission_id))
 
 
 @router.get(
@@ -631,6 +730,83 @@ async def submit(
         object_id=sub.id,
         actor=user,
         after={"version_id": sub.current_version_id},
+    )
+    await session.flush()
+    return SubmissionOut.model_validate(await _load_submission(session, submission_id))
+
+
+class AdminOverrideBody(BaseModel):
+    reason: str = Field(min_length=4, max_length=500)
+
+
+@router.post(
+    "/{submission_id}/admin-override-submit",
+    response_model=SubmissionOut,
+    summary="管理员逾期/窗口外特批提交（FR-011）",
+)
+async def admin_override_submit(
+    submission_id: str,
+    payload: AdminOverrideBody,
+    session: AsyncSession = Depends(get_session),
+    admin: User = Depends(require_roles(Role.ADMIN)),
+) -> SubmissionOut:
+    """管理员特批提交：允许在截止后或时间窗外提交当前版本，必须记录授权原因。"""
+    sub = await _load_submission(session, submission_id)
+    enr = await session.get(Enrollment, sub.enrollment_id)
+    assert enr is not None
+    comp = await session.get(Competition, enr.competition_id)
+    assert comp is not None
+
+    allowed_states = {
+        CompetitionState.RUNNING.value,
+        CompetitionState.SUBMISSION_OPEN.value,
+        CompetitionState.SUBMISSION_CLOSED.value,
+    }
+    ensure_not_paused(comp)
+    if comp.state not in allowed_states:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "只有比赛进行中、提交开放或提交截止阶段允许管理员特批提交",
+        )
+    if not sub.current_version_id:
+        raise HTTPException(status.HTTP_409_CONFLICT, "尚未上传任何版本，无法特批提交")
+    if sub.status in (SubmissionStatus.SUBMITTED.value, SubmissionStatus.LOCKED.value):
+        raise HTTPException(status.HTTP_409_CONFLICT, "作品已提交，无需特批")
+
+    before = {"status": sub.status}
+    sub.status = (
+        SubmissionStatus.LOCKED.value
+        if comp.state == CompetitionState.SUBMISSION_CLOSED.value
+        else SubmissionStatus.SUBMITTED.value
+    )
+    sub.submitted_at = datetime.now(UTC)
+
+    await audit.record(
+        session,
+        action=AuditAction.SUBMIT,
+        object_type="Submission",
+        object_id=sub.id,
+        actor=admin,
+        before=before,
+        after={
+            "status": sub.status,
+            "version_id": sub.current_version_id,
+            "override": True,
+            "competition_state": comp.state,
+        },
+        reason=payload.reason,
+    )
+    member_ids = (
+        await session.execute(
+            select(TeamMember.user_id).where(TeamMember.team_id == enr.team_id)
+        )
+    ).scalars().all()
+    await notify_users(
+        session,
+        recipient_ids=member_ids,
+        competition_id=comp.id,
+        title=f"作品已由管理员特批提交：{comp.title}",
+        body=f"队伍作品已由管理员特批提交。授权原因：{payload.reason}",
     )
     await session.flush()
     return SubmissionOut.model_validate(await _load_submission(session, submission_id))

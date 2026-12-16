@@ -32,6 +32,9 @@ class Settings(BaseSettings):
     secret_key: str = "dev-only-secret-change-me"
     access_token_expire_minutes: int = 480
     algorithm: str = "HS256"
+    refresh_token_expire_days: int = 14
+    login_max_failures: int = 5
+    login_lock_minutes: int = 5
 
     storage_backend: str = "local"
     storage_local_root: str = "./data/uploads"
@@ -42,6 +45,30 @@ class Settings(BaseSettings):
     cors_origins: str = "http://127.0.0.1:5173,http://localhost:5173"
 
     seed_on_startup: bool = True
+    # true：启动时执行 Alembic upgrade head；false：保留 create_all 自动建表（本地开发默认）
+    auto_migrate: bool = False
+
+    # ── 外部通知通道（EMAIL / WEBHOOK）────────────────────
+    smtp_host: str = ""
+    smtp_port: int = 587
+    smtp_username: str = ""
+    smtp_password: str = ""
+    smtp_from: str = "noreply@mmcm.local"
+    smtp_use_tls: bool = True
+    smtp_timeout_seconds: float = 10.0
+    notification_webhook_url: str = ""
+    notification_webhook_timeout_seconds: float = 10.0
+
+    # ── OCR 引擎与后台任务队列 ─────────────────────────────
+    # ocr_engine: auto | rapidocr | tesseract | http | disabled
+    ocr_engine: str = "auto"
+    ocr_http_url: str = ""
+    ocr_http_api_key: str = ""
+    ocr_max_pages: int = 10
+    ocr_render_dpi: int = 200
+    ocr_min_chars: int = 5
+    worker_poll_seconds: float = 1.0
+    job_retry_base_seconds: int = 30
 
     # ── AI 预评级（评审侧）──────────────────────────────────
     # heuristic 默认离线可跑；切 openai_compatible 需配 base_url/api_key/model_name。
@@ -87,6 +114,14 @@ class Settings(BaseSettings):
         if p is None:
             return self.database_url
         return f"sqlite+aiosqlite:///{p.as_posix()}"
+
+    @property
+    def resolved_sync_database_url(self) -> str:
+        """Alembic 使用的同步驱动连接串。"""
+        if self.is_sqlite:
+            p = self.sqlite_path
+            return f"sqlite:///{(p.as_posix() if p is not None else './data/mmcm.db')}"
+        return self.database_url.replace("+asyncpg", "+psycopg")
 
     @property
     def storage_root(self) -> Path:

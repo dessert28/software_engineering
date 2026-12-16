@@ -419,11 +419,16 @@ class TestRunningSubmissionAndAdminLists:
         ).status_code == 403
 
         # 超过 submission_closes_at 时上传/提交均返回 409
-        await client.patch(
+        # 同步把提交开始时间移到更早，避免与截止时间倒挂（时间窗校验要求）
+        patched_window = await client.patch(
             f"/api/competitions/{comp_id}",
-            json={"submission_closes_at": (now - timedelta(minutes=5)).isoformat()},
+            json={
+                "submission_opens_at": (now - timedelta(hours=2)).isoformat(),
+                "submission_closes_at": (now - timedelta(minutes=5)).isoformat(),
+            },
             headers=admin_headers,
         )
+        assert patched_window.status_code == 200, patched_window.text
         late_upload = await client.post(
             f"/api/submissions/{sub_id}/versions",
             files={"file": ("late.pdf", b"%PDF-late", "application/pdf")},

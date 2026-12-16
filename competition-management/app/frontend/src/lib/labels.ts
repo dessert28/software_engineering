@@ -153,6 +153,7 @@ export const ISSUE_STATUS_LABEL: Record<string, string> = {
 export const EXPORT_FORMAT_LABEL: Record<string, string> = {
   CSV: 'CSV',
   JSON: 'JSON',
+  ZIP: 'ZIP 归档包',
   XLSX: 'Excel',
 }
 

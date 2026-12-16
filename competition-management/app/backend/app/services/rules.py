@@ -73,9 +73,16 @@ def validate_transition(current: CompetitionState, target: CompetitionState, rea
 
 
 # ─────────────────── 时间窗判断 ───────────────────
+def ensure_not_paused(competition: Competition) -> None:
+    if getattr(competition, "is_paused", False):
+        raise HTTPException(status.HTTP_409_CONFLICT, "赛事已暂停，请等待管理员恢复后再操作")
+
+
 def is_submission_open(competition: Competition, now: datetime | None = None) -> bool:
-    """提交窗口是否开放：RUNNING / SUBMISSION_OPEN 阶段，且在截止时间前。"""
+    """提交窗口是否开放：RUNNING / SUBMISSION_OPEN 阶段，且在截止时间前，未被暂停。"""
     now = now or datetime.now(UTC)
+    if getattr(competition, "is_paused", False):
+        return False
     if competition.state not in UPLOADABLE_STATES:
         return False
     if competition.submission_closes_at and now > _aware(competition.submission_closes_at):
@@ -102,6 +109,7 @@ def ensure_submittable(competition: Competition, submission: Submission) -> None
 
 def ensure_version_before_deadline(competition: Competition, now: datetime | None = None) -> None:
     now = now or datetime.now(UTC)
+    ensure_not_paused(competition)
     if competition.state not in UPLOADABLE_STATES:
         raise HTTPException(status.HTTP_409_CONFLICT, "赛事未处于可提交阶段")
     if competition.submission_closes_at and now > _aware(competition.submission_closes_at):
@@ -127,29 +135,33 @@ def compute_total(dimension: dict[str, float], rubric: list[dict[str, object]]) 
     return round(acc / weight_sum, 2)
 
 
+def aggregate_values(values: list[float], strategy: str = "MEAN") -> float:
+    """把一组专家分汇总成一个最终分（调用方已排除 ADVISORY 并应用复核修订）。"""
+    if not values:
+        return 0.0
+    if len(values) == 1:
+        return round(values[0], 2)
+    if strategy == "MEDIAN":
+        return round(statistics.median(values), 2)
+    if strategy == "TRIMMED_MEAN" and len(values) >= 3:
+        ordered = sorted(values)
+        trimmed = ordered[1:-1]
+        return round(sum(trimmed) / len(trimmed), 2)
+    return round(sum(values) / len(values), 2)
+
+
 def aggregate_scores(scores: list[ScoreRecord], strategy: str = "MEAN") -> float:
-    """把多位专家的总分汇总成一个最终分。
+    """把多位专家的总分汇总成一个最终分；ADVISORY 永远不入加权。
 
     strategy:
       MEAN          算术平均
       TRIMMED_MEAN  去掉最高最低后平均（至少 3 位专家才生效）
       MEDIAN        中位数
     """
-    values = [s.total_score for s in scores if s.authority != ScoreAuthority.ADVISORY.value]
-    if not values:
-        return 0.0
-    if len(values) == 1:
-        return round(values[0], 2)
-
-    if strategy == "MEDIAN":
-        return round(statistics.median(values), 2)
-
-    if strategy == "TRIMMED_MEAN" and len(values) >= 3:
-        ordered = sorted(values)
-        trimmed = ordered[1:-1]
-        return round(sum(trimmed) / len(trimmed), 2)
-
-    return round(sum(values) / len(values), 2)
+    return aggregate_values(
+        [s.total_score for s in scores if s.authority != ScoreAuthority.ADVISORY.value],
+        strategy,
+    )
 
 
 def assign_ranks(rows: list[tuple[str, float]]) -> dict[str, int]:

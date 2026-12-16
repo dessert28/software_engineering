@@ -23,6 +23,7 @@ import {
   Popconfirm,
   Row,
   Segmented,
+  Select,
   Space,
   Steps,
   Switch,
@@ -46,10 +47,13 @@ interface CompetitionFormValues {
   min_team_size?: number
   max_team_size?: number
   require_school_review?: boolean
+  rule_profile_id?: string | null
   registration_opens_at?: Dayjs
   registration_closes_at?: Dayjs
   submission_opens_at?: Dayjs
   submission_closes_at?: Dayjs
+  appeal_opens_at?: Dayjs
+  appeal_closes_at?: Dayjs
 }
 
 function stageStepIndex(state: string): number {
@@ -70,6 +74,11 @@ export default function CompetitionListPage() {
   const [form] = Form.useForm<CompetitionFormValues>()
 
   const { data, isLoading } = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
+  const ruleProfiles = useQuery({
+    queryKey: ['rule-profiles'],
+    queryFn: api.ruleProfiles,
+    enabled: isAdmin,
+  })
 
   const createComp = useMutation({
     mutationFn: (values: CompetitionFormValues) => {
@@ -85,6 +94,9 @@ export default function CompetitionListPage() {
         registration_closes_at: values.registration_closes_at?.toISOString(),
         submission_opens_at: values.submission_opens_at?.toISOString(),
         submission_closes_at: values.submission_closes_at?.toISOString(),
+        appeal_opens_at: values.appeal_opens_at?.toISOString(),
+        appeal_closes_at: values.appeal_closes_at?.toISOString(),
+        rule_profile_id: values.rule_profile_id ?? null,
       }
       return api.createCompetition(payload)
     },
@@ -92,6 +104,17 @@ export default function CompetitionListPage() {
       message.success('赛事已创建')
       setCreateOpen(false)
       form.resetFields()
+      void qc.invalidateQueries({ queryKey: ['competitions'] })
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+
+  const autoAdvance = useMutation({
+    mutationFn: api.autoAdvanceCompetitions,
+    onSuccess: (rows) => {
+      message.success(
+        rows.length ? `已自动推进 ${rows.length} 个状态节点` : '当前没有到期需要推进的赛事',
+      )
       void qc.invalidateQueries({ queryKey: ['competitions'] })
     },
     onError: (e: Error) => message.error(e.message),
@@ -265,9 +288,14 @@ export default function CompetitionListPage() {
           </Typography.Text>
         </Space>
         {isAdmin && (
-          <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
-            新建赛事
-          </Button>
+          <Space>
+            <Button loading={autoAdvance.isPending} onClick={() => autoAdvance.mutate()}>
+              自动推进到期赛事
+            </Button>
+            <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
+              新建赛事
+            </Button>
+          </Space>
         )}
       </div>
 
@@ -463,6 +491,28 @@ export default function CompetitionListPage() {
               </Form.Item>
             </Col>
           </Row>
+          <Row gutter={12}>
+            <Col span={12}>
+              <Form.Item name="appeal_opens_at" label="申诉开始时间（选填）">
+                <DatePicker showTime style={{ width: '100%' }} placeholder="选择时间" />
+              </Form.Item>
+            </Col>
+            <Col span={12}>
+              <Form.Item name="appeal_closes_at" label="申诉截止时间（选填）">
+                <DatePicker showTime style={{ width: '100%' }} placeholder="选择时间" />
+              </Form.Item>
+            </Col>
+          </Row>
+          <Form.Item name="rule_profile_id" label="规则档案（评分细则 / 汇总策略 / AI 阈值）">
+            <Select
+              allowClear
+              placeholder="留空使用默认评分细则"
+              options={(ruleProfiles.data ?? []).map((p) => ({
+                value: p.id,
+                label: `${p.name} · v${p.version}（${p.aggregation}）`,
+              }))}
+            />
+          </Form.Item>
         </Form>
       </Modal>
     </Space>

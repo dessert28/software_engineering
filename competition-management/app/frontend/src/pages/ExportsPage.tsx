@@ -25,8 +25,9 @@ const DATA_KINDS = [
   { value: 'REVIEWS', label: '评审数据' },
   { value: 'RESULTS', label: '成绩结果' },
   { value: 'AUDIT', label: '审计日志' },
+  { value: 'ALL', label: '全量归档包（ZIP）' },
 ]
-const FORMATS = ['CSV', 'JSON']
+const FORMATS = ['CSV', 'JSON', 'ZIP']
 
 export default function ExportsPage() {
   const { hasRole } = useAuth()
@@ -37,6 +38,11 @@ export default function ExportsPage() {
   const [cid, setCid] = useState<string>()
   const [dataKind, setDataKind] = useState('SUBMISSIONS')
   const [format, setFormat] = useState('CSV')
+  const changeDataKind = (value: string) => {
+    setDataKind(value)
+    if (value === 'ALL') setFormat('ZIP')
+    else if (format === 'ZIP') setFormat('CSV')
+  }
   const [archiveNote, setArchiveNote] = useState('')
 
   const comps = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
@@ -158,6 +164,57 @@ export default function ExportsPage() {
       width: 160,
       render: (v: string) => new Date(v).toLocaleString('zh-CN'),
     },
+    {
+      title: '操作',
+      key: 'actions',
+      width: 200,
+      render: (_: unknown, r: ArchiveRecord) => (
+        <Space size={0}>
+          <Button
+            type="link"
+            size="small"
+            onClick={async () => {
+              if (!cid) return
+              try {
+                const { blob, fileName } = await api.downloadArchiveSnapshot(cid, r.id)
+                const url = URL.createObjectURL(blob)
+                const a = document.createElement('a')
+                a.href = url
+                a.download = fileName
+                a.click()
+                URL.revokeObjectURL(url)
+              } catch (e) {
+                message.error((e as Error).message)
+              }
+            }}
+          >
+            下载快照
+          </Button>
+          <Button
+            type="link"
+            size="small"
+            onClick={() => {
+              if (!cid) return
+              modal.confirm({
+                title: '从归档快照恢复赛事副本？',
+                content: '将在草稿状态创建新的赛事副本，不会修改已归档赛事。',
+                onOk: async () => {
+                  try {
+                    const res = await api.restoreArchive(cid, r.id)
+                    message.success(`已恢复为赛事副本：${res.title}`)
+                    invalidate()
+                  } catch (e) {
+                    message.error((e as Error).message)
+                  }
+                },
+              })
+            }}
+          >
+            恢复副本
+          </Button>
+        </Space>
+      ),
+    },
   ]
 
   if (!isAdmin) {
@@ -192,7 +249,7 @@ export default function ExportsPage() {
           <Select
             style={{ width: 160 }}
             value={dataKind}
-            onChange={setDataKind}
+            onChange={changeDataKind}
             options={DATA_KINDS}
           />
           <Select

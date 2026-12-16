@@ -217,6 +217,28 @@ export default function SubmissionModal({
       render: (size: number | null | undefined) => formatBytes(size ?? null),
     },
     {
+      title: '解析',
+      dataIndex: 'parse_status',
+      width: 118,
+      render: (s: string | undefined, row) => {
+        if (!s || s === 'NOT_PARSED') return <Tag>未解析</Tag>
+        if (s === 'PARSED')
+          return (
+            <Tooltip title={`解析方式：${row.parse_method ?? '—'} · 正文字数：${row.parsed_chars ?? 0}`}>
+              <Tag color="success">已解析</Tag>
+            </Tooltip>
+          )
+        if (s === 'OCR_REQUIRED')
+          return (
+            <Tooltip title="已进入 OCR 队列，等待管理员回填正文">
+              <Tag color="warning">需 OCR</Tag>
+            </Tooltip>
+          )
+        if (s === 'FAILED') return <Tag color="error">解析失败</Tag>
+        return <Tag>{s}</Tag>
+      },
+    },
+    {
       title: '上传时间',
       dataIndex: 'created_at',
       width: 162,

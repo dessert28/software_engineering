@@ -63,3 +63,10 @@ ai-engine-check-*/
 seedcheck-*/
 coldstart_*.db
 pytest-of-*/
+
+# ── 实验四五临时文件（pip 元数据、alembic 临时目录、诊断 PDF） ──
+pip-metadata-*/
+alembic-gen-*/
+competition-management/app/backend/blank_pypdf.pdf
+competition-management/app/backend/diag_copy.pdf
+competition-management/app/backend/ocr_test.pdf

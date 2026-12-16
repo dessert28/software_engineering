@@ -1,11 +1,13 @@
 import { useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import type { Dayjs } from 'dayjs'
 import {
   App,
   Badge,
   Button,
   Card,
+  DatePicker,
   Descriptions,
   Empty,
   Form,
@@ -40,6 +42,8 @@ interface SendForm {
   targetType: 'all' | 'role' | 'user'
   target_role?: string
   recipient_id?: string
+  channel?: 'IN_APP' | 'EMAIL' | 'WEBHOOK'
+  scheduled_at?: Dayjs | null
 }
 
 export default function NotificationsPage() {
@@ -113,12 +117,23 @@ export default function NotificationsPage() {
         target_role:
           v.targetType === 'all' ? 'ALL' : v.targetType === 'role' ? v.target_role : undefined,
         recipient_id: v.targetType === 'user' ? v.recipient_id : undefined,
+        channel: v.channel ?? 'IN_APP',
+        scheduled_at: v.scheduled_at ? v.scheduled_at.toISOString() : undefined,
       }),
     onSuccess: (rows) => {
       message.success(`已发送 ${rows.length} 条通知`)
       setSendOpen(false)
       form.resetFields()
       setScope('all')
+      invalidate()
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+
+  const retryNote = useMutation({
+    mutationFn: (id: string) => api.retryNotification(id),
+    onSuccess: () => {
+      message.success('外部通知已重试')
       invalidate()
     },
     onError: (e: Error) => message.error(e.message),
@@ -419,7 +434,7 @@ export default function NotificationsPage() {
       </Card>
 
       <Modal
-        title="发送站内通知"
+        title="发送通知"
         open={sendOpen}
         onCancel={() => setSendOpen(false)}
         onOk={() => form.submit()}
@@ -452,6 +467,22 @@ export default function NotificationsPage() {
               placeholder="全站通知（不绑定赛事）"
               options={(comps.data ?? []).map((c) => ({ value: c.id, label: c.title }))}
             />
+          </Form.Item>
+          <Form.Item name="channel" label="通知通道" initialValue="IN_APP">
+            <Select
+              options={[
+                { value: 'IN_APP', label: '站内通知' },
+                { value: 'EMAIL', label: '邮件（SMTP）' },
+                { value: 'WEBHOOK', label: 'Webhook（短信/IM 网关）' },
+              ]}
+            />
+          </Form.Item>
+          <Form.Item
+            name="scheduled_at"
+            label="定时发送时间（选填）"
+            extra="留空立即发送；未来时间先进入待发送状态，到期后由派发接口或收件箱读取触发"
+          >
+            <DatePicker showTime style={{ width: '100%' }} />
           </Form.Item>
           <Form.Item name="targetType" label="接收方式">
             <Radio.Group>
@@ -516,6 +547,19 @@ export default function NotificationsPage() {
                   标记已读
                 </Button>
               )}
+              {detail.from === 'all' &&
+                detail.item.channel !== 'IN_APP' &&
+                detail.item.status === 'FAILED' && (
+                  <Button
+                    loading={retryNote.isPending}
+                    onClick={async () => {
+                      const updated = await retryNote.mutateAsync(detail.item.id)
+                      setDetail({ ...detail, item: updated })
+                    }}
+                  >
+                    重试发送
+                  </Button>
+                )}
               <Button type="primary" onClick={() => setDetail(null)}>
                 关闭
               </Button>
@@ -536,6 +580,26 @@ export default function NotificationsPage() {
                 {new Date(detail.item.created_at).toLocaleString('zh-CN')}
               </Descriptions.Item>
               <Descriptions.Item label="接收对象">{renderTarget(detail.item)}</Descriptions.Item>
+              <Descriptions.Item label="通道">
+                {detail.item.channel === 'IN_APP'
+                  ? '站内'
+                  : detail.item.channel === 'EMAIL'
+                    ? '邮件'
+                    : detail.item.channel === 'WEBHOOK'
+                      ? 'Webhook'
+                      : detail.item.channel}
+                {detail.item.channel !== 'IN_APP' && ` · 尝试 ${detail.item.attempts ?? 0} 次`}
+              </Descriptions.Item>
+              <Descriptions.Item label="定时时间">
+                {detail.item.scheduled_at
+                  ? new Date(detail.item.scheduled_at).toLocaleString('zh-CN')
+                  : '—'}
+              </Descriptions.Item>
+              {detail.item.last_error && (
+                <Descriptions.Item label="最近错误" span={2}>
+                  <Typography.Text type="danger">{detail.item.last_error}</Typography.Text>
+                </Descriptions.Item>
+              )}
               <Descriptions.Item label="关联赛事">
                 {detail.item.competition_id ? (
                   <Link

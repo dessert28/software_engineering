@@ -12,10 +12,11 @@ import {
   Table,
   Tag,
   Typography,
+  Upload,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 
-import { api, type Appeal } from '../api/client'
+import { api, type Appeal, type AppealAttachment } from '../api/client'
 import { useAuth } from '../components/AuthContext'
 import { APPEAL_DECISION_LABEL, APPEAL_STATUS_LABEL } from '../lib/labels'
 
@@ -42,6 +43,7 @@ export default function AppealsPage() {
   const [resolution, setResolution] = useState('')
   const [assigning, setAssigning] = useState<string | null>(null)
   const [handlerId, setHandlerId] = useState('')
+  const [attachAppeal, setAttachAppeal] = useState<Appeal | null>(null)
 
   const comps = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
   const myTeams = useQuery({
@@ -58,6 +60,11 @@ export default function AppealsPage() {
     queryKey: ['appeals', 'admin', adminCid],
     queryFn: () => api.competitionAppeals(adminCid!),
     enabled: isAdmin && !!adminCid,
+  })
+  const attachments = useQuery({
+    queryKey: ['appeal-attachments', attachAppeal?.id],
+    queryFn: () => api.appealAttachments(attachAppeal!.id),
+    enabled: !!attachAppeal,
   })
 
   const invalidate = () => {
@@ -100,6 +107,30 @@ export default function AppealsPage() {
     },
     onError: (e: Error) => message.error(e.message),
   })
+
+  const uploadAttachment = useMutation({
+    mutationFn: ({ appealId, file }: { appealId: string; file: File }) =>
+      api.uploadAppealAttachment(appealId, file),
+    onSuccess: () => {
+      message.success('附件已上传')
+      void qc.invalidateQueries({ queryKey: ['appeal-attachments'] })
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+
+  const downloadAttachment = async (appealId: string, attachment: AppealAttachment) => {
+    try {
+      const { blob, fileName } = await api.downloadAppealAttachment(appealId, attachment)
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = fileName
+      a.click()
+      URL.revokeObjectURL(url)
+    } catch (e) {
+      message.error((e as Error).message)
+    }
+  }
 
   const columns: ColumnsType<Appeal> = [
     { title: '申诉编号', dataIndex: 'appeal_no', width: 140 },
@@ -145,6 +176,16 @@ export default function AppealsPage() {
       dataIndex: 'created_at',
       width: 160,
       render: (v: string) => new Date(v).toLocaleString('zh-CN'),
+    },
+    {
+      title: '附件',
+      key: 'attachments',
+      width: 80,
+      render: (_: unknown, r: Appeal) => (
+        <Button type="link" size="small" onClick={() => setAttachAppeal(r)}>
+          查看
+        </Button>
+      ),
     },
     ...(isAdmin
       ? [
@@ -262,6 +303,60 @@ export default function AppealsPage() {
           }}
         />
       </Card>
+
+      <Modal
+        title={`申诉附件${attachAppeal ? ` · ${attachAppeal.appeal_no}` : ''}`}
+        open={!!attachAppeal}
+        onCancel={() => setAttachAppeal(null)}
+        footer={null}
+        destroyOnClose
+      >
+        <Space direction="vertical" size={12} style={{ width: '100%' }}>
+          {attachAppeal &&
+            !['CLOSED', 'WITHDRAWN'].includes(attachAppeal.status) && (
+              <Upload
+                showUploadList={false}
+                beforeUpload={(file) => {
+                  uploadAttachment.mutate({ appealId: attachAppeal.id, file })
+                  return false
+                }}
+              >
+                <Button loading={uploadAttachment.isPending}>上传证据附件</Button>
+              </Upload>
+            )}
+          <Table<AppealAttachment>
+            rowKey="id"
+            size="small"
+            loading={attachments.isLoading}
+            pagination={false}
+            dataSource={attachments.data ?? []}
+            locale={{ emptyText: <Empty description="暂无附件" /> }}
+            columns={[
+              { title: '文件名', dataIndex: 'display_name' },
+              {
+                title: '大小',
+                dataIndex: 'file_size',
+                width: 100,
+                render: (v: number) => `${(v / 1024).toFixed(1)} KB`,
+              },
+              {
+                title: '操作',
+                width: 80,
+                render: (_: unknown, r: AppealAttachment) =>
+                  attachAppeal ? (
+                    <Button
+                      type="link"
+                      size="small"
+                      onClick={() => void downloadAttachment(attachAppeal.id, r)}
+                    >
+                      下载
+                    </Button>
+                  ) : null,
+              },
+            ]}
+          />
+        </Space>
+      </Modal>
 
       <Modal
         title="指派处理人"

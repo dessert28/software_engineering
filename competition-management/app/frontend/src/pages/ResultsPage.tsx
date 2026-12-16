@@ -4,7 +4,7 @@ import { TrophyOutlined } from '@ant-design/icons'
 import { Alert, Card, Col, Empty, Row, Select, Space, Statistic, Table, Tag, Typography } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 
-import { api, type ResultRow } from '../api/client'
+import { api, type ResultRevision, type ResultRow } from '../api/client'
 import { useAuth } from '../components/AuthContext'
 
 const AWARD_COLOR: Record<string, string> = {
@@ -33,6 +33,11 @@ export default function ResultsPage() {
     queryKey: ['results', cid, hasRole('ADMIN')],
     queryFn: () => runner(cid!),
     enabled: !!cid,
+  })
+  const revisions = useQuery({
+    queryKey: ['result-revisions', cid],
+    queryFn: () => api.resultRevisions(cid!),
+    enabled: hasRole('ADMIN') && !!cid,
   })
 
   const data = rows.data ?? []
@@ -157,6 +162,39 @@ export default function ResultsPage() {
           locale={{ emptyText: <Empty description={cid ? '暂无已发布成绩记录' : '请先选择赛事'} /> }}
         />
       </Card>
+
+      {hasRole('ADMIN') && (
+        <Card className="mmcm-card" size="small" title="成绩汇总修订历史">
+          <Table<ResultRevision>
+            rowKey="id"
+            size="small"
+            loading={revisions.isLoading}
+            pagination={{ pageSize: 10, showSizeChanger: false }}
+            dataSource={revisions.data ?? []}
+            locale={{ emptyText: <Empty description="暂无汇总记录" /> }}
+            columns={[
+              { title: '修订版本', dataIndex: 'revision_no', width: 90, render: (v: number) => `v${v}` },
+              {
+                title: '原因',
+                dataIndex: 'reason',
+                render: (v: string | null) => v ?? '—',
+              },
+              {
+                title: '结果条数',
+                dataIndex: 'results',
+                width: 90,
+                render: (v: ResultRevision['results']) => v.length,
+              },
+              {
+                title: '时间',
+                dataIndex: 'created_at',
+                width: 170,
+                render: (v: string) => new Date(v).toLocaleString('zh-CN'),
+              },
+            ]}
+          />
+        </Card>
+      )}
     </Space>
   )
 }

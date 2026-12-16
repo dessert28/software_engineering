@@ -12,8 +12,9 @@ import json
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import FileResponse
+from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -56,6 +57,7 @@ from app.services import audit
 from app.services.notify import notify_users
 from app.services.rules import (
     compute_total,
+    ensure_not_paused,
     mark_overdue,
     parse_rubric,
 )
@@ -147,6 +149,7 @@ async def create_review_task(
     comp = await session.get(Competition, payload.competition_id)
     if comp is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "赛事不存在")
+    ensure_not_paused(comp)
     if comp.state not in (
         CompetitionState.SUBMISSION_CLOSED.value,
         CompetitionState.REVIEWING.value,
@@ -340,6 +343,7 @@ async def submit_score(
 
     comp = await session.get(Competition, task.competition_id)
     assert comp is not None
+    ensure_not_paused(comp)
     rubric = parse_rubric(comp.rule_profile, RUBRIC_ITEMS)
 
     # 必填项校验：评语至少 10 字
@@ -410,6 +414,130 @@ async def review_progress(
     )
 
 
+class ExpertProgress(BaseModel):
+    reviewer_id: str
+    reviewer_name: str | None = None
+    reviewer_email: str | None = None
+    total_tasks: int = 0
+    assigned: int = 0
+    in_progress: int = 0
+    submitted: int = 0
+    overdue: int = 0
+    replaced: int = 0
+    completion_rate: float = 0.0
+
+
+@router.get(
+    "/competitions/{competition_id}/review-progress/by-expert",
+    response_model=list[ExpertProgress],
+    summary="按专家统计评审进度（FR-016）",
+)
+async def review_progress_by_expert(
+    competition_id: str,
+    session: AsyncSession = Depends(get_session),
+    _admin: User = Depends(_admin),
+) -> list[ExpertProgress]:
+    rows = (
+        await session.execute(
+            select(ReviewTask)
+            .where(ReviewTask.competition_id == competition_id)
+            .options(selectinload(ReviewTask.reviewer))
+        )
+    ).scalars().all()
+    mark_overdue(rows)
+    await session.flush()
+
+    grouped: dict[str, list[ReviewTask]] = {}
+    for t in rows:
+        grouped.setdefault(t.reviewer_id, []).append(t)
+
+    out: list[ExpertProgress] = []
+    for reviewer_id, tasks in grouped.items():
+        counts: dict[str, int] = {}
+        for t in tasks:
+            counts[t.status] = counts.get(t.status, 0) + 1
+        total = len(tasks)
+        done = counts.get(ReviewTaskStatus.SUBMITTED.value, 0)
+        first = tasks[0]
+        out.append(
+            ExpertProgress(
+                reviewer_id=reviewer_id,
+                reviewer_name=first.reviewer_name,
+                reviewer_email=first.reviewer_email,
+                total_tasks=total,
+                assigned=counts.get(ReviewTaskStatus.ASSIGNED.value, 0),
+                in_progress=counts.get(ReviewTaskStatus.IN_PROGRESS.value, 0),
+                submitted=done,
+                overdue=counts.get(ReviewTaskStatus.OVERDUE.value, 0),
+                replaced=counts.get(ReviewTaskStatus.REPLACED.value, 0),
+                completion_rate=round(done / total, 4) if total else 0.0,
+            )
+        )
+    out.sort(key=lambda x: (-x.overdue, -(x.total_tasks - x.submitted), x.reviewer_id))
+    return out
+
+
+@router.post(
+    "/competitions/{competition_id}/review-reminders",
+    summary="发送评审逾期/待办提醒（管理员）",
+)
+async def remind_reviewers(
+    competition_id: str,
+    session: AsyncSession = Depends(get_session),
+    _admin: User = Depends(_admin),
+) -> dict[str, int]:
+    comp = await session.get(Competition, competition_id)
+    if comp is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "赛事不存在")
+    tasks = (
+        await session.execute(
+            select(ReviewTask)
+            .where(ReviewTask.competition_id == competition_id)
+            .options(selectinload(ReviewTask.reviewer))
+        )
+    ).scalars().all()
+    mark_overdue(tasks)
+    await session.flush()
+
+    pending = [
+        t
+        for t in tasks
+        if t.status
+        in (
+            ReviewTaskStatus.ASSIGNED.value,
+            ReviewTaskStatus.IN_PROGRESS.value,
+            ReviewTaskStatus.OVERDUE.value,
+        )
+    ]
+    grouped: dict[str, list[ReviewTask]] = {}
+    for t in pending:
+        grouped.setdefault(t.reviewer_id, []).append(t)
+
+    notified = 0
+    for reviewer_id, items in grouped.items():
+        overdue_count = sum(
+            1 for i in items if i.status == ReviewTaskStatus.OVERDUE.value
+        )
+        created = await notify_users(
+            session,
+            recipient_ids=[reviewer_id],
+            competition_id=competition_id,
+            title=f"评审任务提醒：{comp.title}",
+            body=(
+                f"您还有 {len(items)} 个未完成评审任务，其中 {overdue_count} 个已逾期，"
+                "请尽快前往「双盲评审任务」处理。"
+            ),
+        )
+        notified += len(created)
+    await session.flush()
+    return {
+        "tasks": len(pending),
+        "reviewers": len(grouped),
+        "overdue": sum(1 for t in pending if t.status == ReviewTaskStatus.OVERDUE.value),
+        "notified": notified,
+    }
+
+
 @router.get(
     "/competitions/{competition_id}/review-tasks",
     response_model=list[ReviewTaskOut],
@@ -417,15 +545,31 @@ async def review_progress(
 )
 async def list_tasks(
     competition_id: str,
+    status_filter: ReviewTaskStatus | None = Query(default=None, alias="status"),
+    q: str | None = Query(default=None, max_length=100),
+    limit: int | None = Query(default=None, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
     session: AsyncSession = Depends(get_session),
     _admin: User = Depends(_admin),
 ) -> list[ReviewTaskOut]:
-    rows = (
-        await session.execute(
-            select(ReviewTask)
-            .where(ReviewTask.competition_id == competition_id)
-            .options(selectinload(ReviewTask.reviewer))
-            .order_by(ReviewTask.created_at)
+    stmt = (
+        select(ReviewTask)
+        .where(ReviewTask.competition_id == competition_id)
+        .options(selectinload(ReviewTask.reviewer))
+        .order_by(ReviewTask.created_at)
+    )
+    if status_filter is not None:
+        stmt = stmt.where(ReviewTask.status == status_filter.value)
+    if q and q.strip():
+        like = f"%{q.strip()}%"
+        stmt = stmt.join(User, User.id == ReviewTask.reviewer_id).where(
+            ReviewTask.material_ref.like(like)
+            | User.name.like(like)
+            | User.email.like(like)
         )
-    ).scalars().all()
+    if offset:
+        stmt = stmt.offset(offset)
+    if limit is not None:
+        stmt = stmt.limit(limit)
+    rows = (await session.execute(stmt)).scalars().all()
     return [ReviewTaskOut.model_validate(t) for t in rows]

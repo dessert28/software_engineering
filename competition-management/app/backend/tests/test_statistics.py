@@ -219,8 +219,15 @@ async def test_admin_statistics_exact_counts(
     assert d["result"]["max_final_score"] == 90.0
     assert d["result"]["min_final_score"] == 70.0
     assert d["result"]["award_distribution"] == {"一等奖": 1, "二等奖": 1, "三等奖": 1}
+    assert d["result"]["score_distribution"] == {
+        "0-59": 0,
+        "60-69": 0,
+        "70-79": 1,
+        "80-89": 1,
+        "90-100": 1,
+    }
 
-    assert d["team"] == {"total": 3, "with_submission": 2}
+    assert d["team"] == {"total": 3, "with_submission": 2, "by_school": {"未填写": 3}}
     assert len(d["notes"]) >= 2
 
 

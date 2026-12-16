@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from app.core.constants import (
     CompetitionState,
@@ -16,6 +16,7 @@ from app.core.constants import (
     SubmissionStatus,
     TeamMemberRole,
 )
+from app.core.security import validate_password_strength
 
 
 class ORMModel(BaseModel):
@@ -51,6 +52,12 @@ class RegisterRequest(BaseModel):
     def _name(cls, v: str) -> str:
         return v.strip()
 
+    @field_validator("password")
+    @classmethod
+    def _password_strength(cls, v: str) -> str:
+        validate_password_strength(v)
+        return v
+
 
 class UserOut(ORMModel):
     id: str
@@ -65,11 +72,82 @@ class UserOut(ORMModel):
 
 class TokenOut(BaseModel):
     access_token: str
+    refresh_token: str | None = None
     token_type: str = "bearer"
     user: UserOut
 
 
+class RefreshRequest(BaseModel):
+    refresh_token: str = Field(min_length=16, max_length=200)
+
+
+class LogoutRequest(BaseModel):
+    refresh_token: str | None = Field(default=None, max_length=200)
+
+
 # ───────────────────────── 赛事 ─────────────────────────
+COMPETITION_TIME_FIELDS: tuple[str, ...] = (
+    "registration_opens_at",
+    "registration_closes_at",
+    "submission_opens_at",
+    "submission_closes_at",
+    "review_closes_at",
+    "result_publishes_at",
+    "appeal_opens_at",
+    "appeal_closes_at",
+)
+
+_TIME_LABELS: dict[str, str] = {
+    "registration_opens_at": "报名开始时间",
+    "registration_closes_at": "报名截止时间",
+    "submission_opens_at": "提交开始时间",
+    "submission_closes_at": "提交截止时间",
+    "review_closes_at": "评审截止时间",
+    "result_publishes_at": "结果发布时间",
+    "appeal_opens_at": "申诉开始时间",
+    "appeal_closes_at": "申诉截止时间",
+}
+
+
+def _norm_time(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(UTC).replace(tzinfo=None)
+
+
+def validate_competition_times(values: dict[str, object]) -> None:
+    """阶段内与相邻阶段时间校验：报名/提交/申诉窗口自身有序，评审与结果发布不倒挂。"""
+    raw = {k: values.get(k) for k in COMPETITION_TIME_FIELDS}
+    ts: dict[str, datetime] = {
+        k: _norm_time(v) for k, v in raw.items() if isinstance(v, datetime)
+    }
+
+    def require_before(earlier: str, later: str) -> None:
+        if earlier in ts and later in ts and ts[later] < ts[earlier]:
+            raise ValueError(
+                f"{_TIME_LABELS[later]}不能早于{_TIME_LABELS[earlier]}"
+            )
+
+    # 各窗口内部顺序（相等也视为冲突）
+    for a, b in (
+        ("registration_opens_at", "registration_closes_at"),
+        ("submission_opens_at", "submission_closes_at"),
+        ("appeal_opens_at", "appeal_closes_at"),
+    ):
+        if a in ts and b in ts and ts[b] <= ts[a]:
+            raise ValueError(f"{_TIME_LABELS[b]}必须晚于{_TIME_LABELS[a]}")
+
+    # 相邻阶段顺序：提交截止 → 评审截止 → 结果发布 → 申诉开始
+    require_before("submission_closes_at", "review_closes_at")
+    require_before("review_closes_at", "result_publishes_at")
+    require_before("result_publishes_at", "appeal_opens_at")
+
+
+def validate_team_size_range(min_size: int, max_size: int) -> None:
+    if max_size < min_size:
+        raise ValueError("max_team_size 不能小于 min_team_size")
+
+
 class CompetitionCreate(BaseModel):
     title: str = Field(min_length=2, max_length=200)
     edition: str | None = Field(default=None, max_length=50)
@@ -78,12 +156,20 @@ class CompetitionCreate(BaseModel):
     min_team_size: int = Field(default=1, ge=1, le=10)
     max_team_size: int = Field(default=3, ge=1, le=10)
     require_school_review: bool = False
+    rule_profile_id: str | None = None
     registration_opens_at: datetime | None = None
     registration_closes_at: datetime | None = None
     submission_opens_at: datetime | None = None
     submission_closes_at: datetime | None = None
     review_closes_at: datetime | None = None
     result_publishes_at: datetime | None = None
+    appeal_opens_at: datetime | None = None
+    appeal_closes_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def _time_order(self):
+        validate_competition_times(self.model_dump())
+        return self
 
     @field_validator("max_team_size")
     @classmethod
@@ -118,12 +204,15 @@ class CompetitionUpdate(BaseModel):
     min_team_size: int | None = Field(default=None, ge=1, le=10)
     max_team_size: int | None = Field(default=None, ge=1, le=10)
     require_school_review: bool | None = None
+    rule_profile_id: str | None = None
     registration_opens_at: datetime | None = None
     registration_closes_at: datetime | None = None
     submission_opens_at: datetime | None = None
     submission_closes_at: datetime | None = None
     review_closes_at: datetime | None = None
     result_publishes_at: datetime | None = None
+    appeal_opens_at: datetime | None = None
+    appeal_closes_at: datetime | None = None
 
 
 class CompetitionOut(ORMModel):
@@ -136,12 +225,18 @@ class CompetitionOut(ORMModel):
     min_team_size: int
     max_team_size: int
     require_school_review: bool = False
+    rule_profile_id: str | None = None
     registration_opens_at: datetime | None
     registration_closes_at: datetime | None
     submission_opens_at: datetime | None
     submission_closes_at: datetime | None
     review_closes_at: datetime | None
     result_publishes_at: datetime | None
+    appeal_opens_at: datetime | None
+    appeal_closes_at: datetime | None
+    is_paused: bool = False
+    paused_at: datetime | None = None
+    pause_reason: str | None = None
     created_at: datetime
 
 
@@ -161,6 +256,19 @@ class AnnouncementCreate(BaseModel):
     title: str = Field(min_length=2, max_length=200)
     body: str = Field(min_length=1)
     visible_to: str = "ALL"
+
+    @field_validator("visible_to")
+    @classmethod
+    def _visibility(cls, v: str) -> str:
+        raw = (v or "ALL").strip().upper()
+        tokens = {t.strip() for t in raw.replace(";", ",").split(",") if t.strip()}
+        allowed = {"ALL", "ADMIN", "JUDGE", "TEACHER", "CAPTAIN", "MEMBER", "STUDENT", "PARTICIPANTS"}
+        unknown = tokens - allowed
+        if not tokens or unknown:
+            raise ValueError(
+                "visible_to 只能是 ALL、角色代码或 STUDENT/PARTICIPANTS 的逗号组合"
+            )
+        return ",".join(sorted(tokens))
 
 
 class AnnouncementOut(ORMModel):
@@ -227,6 +335,7 @@ class TeamMemberOut(ORMModel):
     contact: str | None
     name: str | None = None
     email: str | None = None
+    confirmed_at: datetime | None = None
 
 
 class TeamOut(ORMModel):
@@ -277,6 +386,9 @@ class VersionOut(ORMModel):
     file_name: str | None = None
     file_size: int | None = None
     md5: str | None = None
+    parse_status: str = "NOT_PARSED"
+    parse_method: str | None = None
+    parsed_chars: int = 0
 
 
 class SubmissionOut(ORMModel):
@@ -431,6 +543,7 @@ class CalculateResponse(BaseModel):
     computed: int
     skipped: list[str] = []
     results: list[ResultOut] = []
+    revision_no: int | None = None
 
 
 # ───────────────────────── 审计 ─────────────────────────

@@ -36,10 +36,13 @@ from app.models import (
     ReviewException,
     ReviewTask,
     ScoreRecord,
+    Submission,
     Team,
+    TeamMember,
     User,
 )
 from app.services import audit
+from app.services.notify import notify_users
 from app.services.rules import compute_total, parse_rubric
 
 router = APIRouter(tags=["评审异常与复核"])
@@ -330,6 +333,25 @@ async def resolve_exception(
         after={"status": exc.status, "action": payload.action},
         reason=payload.handling_note,
     )
+    if payload.action == "REPLACE" and new_task is not None:
+        await notify_users(
+            session,
+            recipient_ids=[new_task.reviewer_id],
+            competition_id=new_task.competition_id,
+            title="新的替换评审任务",
+            body=f"系统已将评审任务替换给您（作品编号 {new_task.material_ref}），请及时完成评分。",
+        )
+    elif payload.action == "EXTEND":
+        await notify_users(
+            session,
+            recipient_ids=[task.reviewer_id],
+            competition_id=task.competition_id,
+            title="评审截止时间已延长",
+            body=(
+                f"您的评审任务截止时间已调整至 "
+                f"{payload.due_at.strftime('%Y-%m-%d %H:%M') if payload.due_at else '—'}。"
+            ),
+        )
     await session.flush()
     return ResolveOut(
         exception=ExceptionOut.model_validate(exc),
@@ -489,6 +511,26 @@ async def decide_recheck(
         after={"status": recheck.status, "revised_total": revised_total},
         reason=payload.comment,
     )
+    task = await session.get(ReviewTask, recheck.task_id)
+    if task is not None:
+        recipients: set[str] = {task.reviewer_id} if task.reviewer_id else set()
+        sub = await session.get(Submission, task.submission_id)
+        if sub is not None:
+            enr = await session.get(Enrollment, sub.enrollment_id)
+            if enr is not None:
+                member_ids = (
+                    await session.execute(
+                        select(TeamMember.user_id).where(TeamMember.team_id == enr.team_id)
+                    )
+                ).scalars().all()
+                recipients.update(member_ids)
+        await notify_users(
+            session,
+            recipient_ids=list(recipients),
+            competition_id=recheck.competition_id,
+            title=f"评审复核结论：{comp.title if comp else ''}",
+            body=f"复核后总分 {revised_total:.2f}。复核意见：{payload.comment}",
+        )
     await session.flush()
     return RecheckOut.model_validate(recheck)
 

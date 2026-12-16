@@ -6,13 +6,12 @@ from collections.abc import Awaitable, Callable
 
 from fastapi import Depends, HTTPException, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.constants import Role
 from app.core.security import decode_token
 from app.db.session import get_session
-from app.models import User
+from app.models import RevokedToken, User
 
 bearer = HTTPBearer(auto_error=False)
 
@@ -29,6 +28,9 @@ async def get_current_user(
     payload = decode_token(creds.credentials)
     if not payload or not payload.get("sub"):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "令牌无效或已过期")
+    jti = payload.get("jti")
+    if jti and await session.get(RevokedToken, str(jti)) is not None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "令牌已失效，请重新登录")
     user = await session.get(User, payload["sub"])
     if user is None or not user.is_active:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "账号不存在或已停用")
