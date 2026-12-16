@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
 import { BankOutlined, LockOutlined, MailOutlined, SafetyCertificateOutlined, UserOutlined } from '@ant-design/icons'
-import { App, Button, Card, Form, Input, Radio, Space, Typography } from 'antd'
+import { App, Button, Card, Form, Input, Space, Typography } from 'antd'
 
 import { api } from '../api/client'
 import { useAuth } from '../components/AuthContext'
@@ -10,7 +10,6 @@ type RegisterValues = {
   name: string
   email: string
   school?: string
-  role: 'CAPTAIN' | 'MEMBER'
   password: string
   confirm: string
 }
@@ -31,7 +30,6 @@ export default function RegisterPage() {
         name: values.name,
         email: values.email,
         school: values.school,
-        role: values.role,
         password: values.password,
       })
       const u = await login(values.email, values.password)
@@ -95,13 +93,12 @@ export default function RegisterPage() {
             </Typography.Text>
           </Space>
 
-          <Form
-            form={form}
-            layout="vertical"
-            onFinish={onFinish}
-            requiredMark={false}
-            initialValues={{ role: 'CAPTAIN' }}
-          >
+          <Typography.Paragraph type="secondary" style={{ marginBottom: 12 }}>
+            注册为学生账号：队长/队员身份按所参加的具体赛事和队伍确定，可在不同赛事中
+            创建队伍成为队长，或加入他人队伍成为队员。
+          </Typography.Paragraph>
+
+          <Form form={form} layout="vertical" onFinish={onFinish} requiredMark={false}>
             <Form.Item
               name="name"
               label="姓名"
@@ -123,17 +120,6 @@ export default function RegisterPage() {
 
             <Form.Item name="school" label="所在学校（用于同校回避与校审归属）">
               <Input prefix={<BankOutlined />} placeholder="例如：浙江树人学院" size="large" />
-            </Form.Item>
-
-            <Form.Item name="role" label="注册身份" required>
-              <Radio.Group
-                optionType="button"
-                buttonStyle="solid"
-                options={[
-                  { label: '队长（可建队/送校审）', value: 'CAPTAIN' },
-                  { label: '队员（加入队伍）', value: 'MEMBER' },
-                ]}
-              />
             </Form.Item>
 
             <Form.Item

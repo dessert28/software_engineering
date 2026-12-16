@@ -79,23 +79,101 @@ async def _setup_team_flow(client, admin_headers, captain_headers):
     return comp_id, team_id, enr_id, teacher_headers
 
 
-async def test_only_captain_can_create_team(client, admin_headers, captain_headers, judge_headers):
+async def test_only_student_accounts_can_create_team(
+    client, admin_headers, captain_headers, judge_headers
+):
     comp_id = await _create_competition(client, admin_headers)
     await _transition(client, admin_headers, comp_id, "REGISTRATION_OPEN")
     body = {"competition_id": comp_id, "name": "越权建队"}
 
     member_headers = await login(client, "member@test.edu")
     teacher_headers = await _create_teacher(client, admin_headers, "teacher_create@test.edu")
-    for headers in (admin_headers, judge_headers, member_headers, teacher_headers):
+    for headers in (admin_headers, judge_headers, teacher_headers):
         resp = await client.post("/api/teams", json=body, headers=headers)
         assert resp.status_code == 403, f"{headers}: {resp.text}"
 
-    ok = await client.post(
+    ok_captain = await client.post(
         "/api/teams",
-        json={"competition_id": comp_id, "name": "队长正常建队"},
+        json={"competition_id": comp_id, "name": "队长账号建队"},
         headers=captain_headers,
     )
-    assert ok.status_code == 201, ok.text
+    assert ok_captain.status_code == 201, ok_captain.text
+
+    # 全局 MEMBER 学生账号也可建队，并在该队中成为队长
+    ok_member = await client.post(
+        "/api/teams",
+        json={"competition_id": comp_id, "name": "学生账号建队"},
+        headers=member_headers,
+    )
+    assert ok_member.status_code == 201, ok_member.text
+    assert any(m["role_in_team"] == "CAPTAIN" for m in ok_member.json()["members"])
+
+
+async def test_member_account_as_team_captain_can_upload_submit_and_appeal(
+    client, admin_headers
+):
+    """学生账号本次是队员、下次建队即可当队长（队内角色决定权限）。"""
+    member_headers = await login(client, "member@test.edu")
+    now = datetime.now(UTC)
+    comp_id = await _create_competition(
+        client,
+        admin_headers,
+        submission_opens_at=(now - timedelta(hours=1)).isoformat(),
+        submission_closes_at=(now + timedelta(days=2)).isoformat(),
+    )
+    assert (await _transition(client, admin_headers, comp_id, "REGISTRATION_OPEN")).status_code == 200
+    team = await client.post(
+        "/api/teams",
+        json={"competition_id": comp_id, "name": "学生新赛事建队"},
+        headers=member_headers,
+    )
+    assert team.status_code == 201, team.text
+    team_id = team.json()["id"]
+    assert any(m["role_in_team"] == "CAPTAIN" for m in team.json()["members"])
+
+    enr = await client.post(
+        "/api/enrollments",
+        json={"competition_id": comp_id, "team_id": team_id},
+        headers=member_headers,
+    )
+    assert enr.status_code == 201, enr.text
+    enr_id = enr.json()["id"]
+    assert (
+        await client.post(
+            f"/api/enrollments/{enr_id}/review",
+            json={"status": "APPROVED"},
+            headers=admin_headers,
+        )
+    ).status_code == 200
+    for target in ("REGISTRATION_CLOSED", "QUALIFICATION_REVIEW", "RUNNING", "SUBMISSION_OPEN"):
+        assert (await _transition(client, admin_headers, comp_id, target)).status_code == 200
+
+    sub = await client.post(
+        f"/api/submissions/by-enrollment/{enr_id}", headers=member_headers
+    )
+    assert sub.status_code == 201, sub.text
+    sub_id = sub.json()["id"]
+    upload = await client.post(
+        f"/api/submissions/{sub_id}/versions",
+        files={"file": ("paper.pdf", b"member-captain-content", "application/pdf")},
+        headers=member_headers,
+    )
+    assert upload.status_code == 201, upload.text
+    submitted = await client.post(f"/api/submissions/{sub_id}/submit", headers=member_headers)
+    assert submitted.status_code == 200, submitted.text
+
+    for target in ("SUBMISSION_CLOSED", "REVIEWING", "RESULT_PENDING", "RESULT_PUBLISHED"):
+        assert (await _transition(client, admin_headers, comp_id, target)).status_code == 200
+    appeal = await client.post(
+        "/api/appeals",
+        json={
+            "competition_id": comp_id,
+            "team_id": team_id,
+            "reason": "对成绩计算方式有疑问，申请复核。",
+        },
+        headers=member_headers,
+    )
+    assert appeal.status_code == 200, appeal.text
 
 
 async def test_member_submission_permissions_strict_fr(

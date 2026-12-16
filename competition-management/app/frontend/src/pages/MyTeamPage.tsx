@@ -207,12 +207,12 @@ export default function MyTeamPage() {
         </div>
         <Space>
           {(user?.role === 'CAPTAIN' || user?.role === 'MEMBER') && (
-            <Button onClick={() => setJoinOpen(true)}>凭邀请码加入</Button>
-          )}
-          {user?.role === 'CAPTAIN' && (
-            <Button type="primary" onClick={() => setCreateOpen(true)}>
-              创建队伍
-            </Button>
+            <>
+              <Button onClick={() => setJoinOpen(true)}>凭邀请码加入</Button>
+              <Button type="primary" onClick={() => setCreateOpen(true)}>
+                创建队伍
+              </Button>
+            </>
           )}
         </Space>
       </Space>

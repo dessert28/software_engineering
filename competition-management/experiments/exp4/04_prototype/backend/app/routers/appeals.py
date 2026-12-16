@@ -47,7 +47,8 @@ from app.services.upload_policy import validate_content_type
 router = APIRouter(tags=["申诉"])
 
 _admin = require_roles(Role.ADMIN)
-_submitter = require_roles(Role.CAPTAIN, Role.TEACHER)
+# 学生账号（CAPTAIN/MEMBER）是否为本队队长由 TeamMember 角色判定；教师按 ADVISOR 判定
+_submitter = require_roles(Role.CAPTAIN, Role.MEMBER, Role.TEACHER)
 
 
 # ───────────────────── 本地 schema（不污染 schemas/__init__.py）─────────────────────
@@ -154,9 +155,9 @@ async def submit_appeal(
     if team.competition_id != payload.competition_id:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "队伍不属于该赛事")
 
-    # 队长必须是该队 CAPTAIN；教师必须是该队 ADVISOR
+    # 队长必须是该队 CAPTAIN（不区分学生账号的 CAPTAIN/MEMBER 全局角色）；教师必须是该队 ADVISOR
     expected_role = (
-        TeamMemberRole.CAPTAIN if user.role == Role.CAPTAIN.value else TeamMemberRole.ADVISOR
+        TeamMemberRole.ADVISOR if user.role == Role.TEACHER.value else TeamMemberRole.CAPTAIN
     )
     membership = (
         await session.execute(

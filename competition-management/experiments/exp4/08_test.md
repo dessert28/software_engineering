@@ -9,7 +9,7 @@
 
 | 检查 | 命令 | 结果 |
 |---|---|---|
-| 后端全量测试 | `.venv/Scripts/python.exe -m pytest -q` | **277 passed**, 2 warnings（29 个测试文件） |
+| 后端全量测试 | `.venv/Scripts/python.exe -m pytest -q` | **278 passed**, 2 warnings（29 个测试文件） |
 | 规则单测 | `.venv/Scripts/python.exe -m pytest tests/test_rules.py -q` | **27 passed**（含新增 PC-06 两项） |
 | 聚合边界 | `.venv/Scripts/python.exe -m pytest tests/test_rules.py::TestAggregation -q` | 9 passed（含越界 `ValueError` 与 0/100 边界） |
 | 查询预算 | `.venv/Scripts/python.exe -m pytest tests/test_results_query_budget.py -q` | **1 passed**（10 队 `SELECT`=10 ≤10；改前 38） |
@@ -41,7 +41,7 @@
 | TC-15 | OP-02 多 chunk + 各路由可访问 | 性能/冒烟 | `pnpm build` 输出 + `evidence/*.png`（登录、赛事列表/详情、AI 预评级、成绩、审计、专家任务、匿名评阅弹窗） | 通过 |
 | TC-16 | FR-021 已发布结果评语查看与权限边界 | 正常/越权 | `tests/test_results_comments.py::test_result_comments_available_only_after_publish_and_to_owner` | 通过 |
 | TC-17 | FR-005 到期定时通知自动派发 | 正常/边界 | `tests/test_notification_auto_dispatch.py::test_background_loop_dispatches_due_in_app_and_external` | 通过 |
-| TC-18 | 角色权限矩阵（建队/提交/复审/结果） | 权限/边界 | `tests/test_role_permissions.py` 5 项；浏览器验证 JUDGE `/results` 重定向、MEMBER `/audit` 重定向、TEACHER `/my-team` 无建队按钮 | 通过 |
+| TC-18 | 角色权限矩阵（建队/提交/复审/结果） | 权限/边界 | `tests/test_role_permissions.py` 6 项（含学生账号跨赛事建队当队长）；浏览器验证 JUDGE `/results` 重定向、MEMBER `/audit` 重定向、TEACHER `/my-team` 无建队按钮 | 通过 |
 
 ---
 
