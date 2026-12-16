@@ -1,24 +1,26 @@
+import { Suspense, lazy } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
 
 import AppLayout from './components/AppLayout'
 import { useAuth } from './components/AuthContext'
-import AdminPage from './pages/AdminPage'
-import AIPreAssessmentPage from './pages/AIPreAssessmentPage'
-import AppealsPage from './pages/AppealsPage'
-import AuditPage from './pages/AuditPage'
-import CollaborationPage from './pages/CollaborationPage'
-import CompetitionDetailPage from './pages/CompetitionDetailPage'
-import CompetitionListPage from './pages/CompetitionListPage'
-import ExportsPage from './pages/ExportsPage'
-import JudgeTasksPage from './pages/JudgeTasksPage'
-import LoginPage from './pages/LoginPage'
-import MyTeamPage from './pages/MyTeamPage'
-import NotificationsPage from './pages/NotificationsPage'
-import ResultsPage from './pages/ResultsPage'
-import RegisterPage from './pages/RegisterPage'
-import ReviewOpsPage from './pages/ReviewOpsPage'
-import SchoolReviewPage from './pages/SchoolReviewPage'
-import StatisticsPage from './pages/StatisticsPage'
+
+const AdminPage = lazy(() => import('./pages/AdminPage'))
+const AIPreAssessmentPage = lazy(() => import('./pages/AIPreAssessmentPage'))
+const AppealsPage = lazy(() => import('./pages/AppealsPage'))
+const AuditPage = lazy(() => import('./pages/AuditPage'))
+const CollaborationPage = lazy(() => import('./pages/CollaborationPage'))
+const CompetitionDetailPage = lazy(() => import('./pages/CompetitionDetailPage'))
+const CompetitionListPage = lazy(() => import('./pages/CompetitionListPage'))
+const ExportsPage = lazy(() => import('./pages/ExportsPage'))
+const JudgeTasksPage = lazy(() => import('./pages/JudgeTasksPage'))
+const LoginPage = lazy(() => import('./pages/LoginPage'))
+const MyTeamPage = lazy(() => import('./pages/MyTeamPage'))
+const NotificationsPage = lazy(() => import('./pages/NotificationsPage'))
+const ResultsPage = lazy(() => import('./pages/ResultsPage'))
+const RegisterPage = lazy(() => import('./pages/RegisterPage'))
+const ReviewOpsPage = lazy(() => import('./pages/ReviewOpsPage'))
+const SchoolReviewPage = lazy(() => import('./pages/SchoolReviewPage'))
+const StatisticsPage = lazy(() => import('./pages/StatisticsPage'))
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const { user } = useAuth()
@@ -28,7 +30,8 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
 
 export default function AppRoutes() {
   return (
-    <Routes>
+    <Suspense fallback={<div style={{ padding: 24 }}>加载中…</div>}>
+      <Routes>
       <Route path="/login" element={<LoginPage />} />
       <Route path="/register" element={<RegisterPage />} />
       <Route
@@ -57,6 +60,7 @@ export default function AppRoutes() {
         <Route path="admin" element={<AdminPage />} />
         <Route path="*" element={<Navigate to="/competitions" replace />} />
       </Route>
-    </Routes>
+      </Routes>
+    </Suspense>
   )
 }

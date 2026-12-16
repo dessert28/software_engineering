@@ -142,13 +142,28 @@ async def calculate_results(
         )
     ).scalars().all()
 
+    enrollment_ids = [enr.id for enr in enrollments]
+    submissions_by_enrollment: dict[str, Submission] = {}
+    teams_by_id: dict[str, Team] = {}
+    if enrollment_ids:
+        rows = (
+            await session.execute(
+                select(Enrollment.id, Submission, Team)
+                .outerjoin(Submission, Submission.enrollment_id == Enrollment.id)
+                .join(Team, Team.id == Enrollment.team_id)
+                .where(Enrollment.id.in_(enrollment_ids))
+            )
+        ).all()
+        for enrollment_id, submission, team in rows:
+            if submission is not None:
+                submissions_by_enrollment[enrollment_id] = submission
+            teams_by_id[team.id] = team
+
     scored: list[tuple[str, str, float, int]] = []  # team_id, team_name, score, review_count
     skipped: list[str] = []
 
     for enr in enrollments:
-        submission = (
-            await session.execute(select(Submission).where(Submission.enrollment_id == enr.id))
-        ).scalar_one_or_none()
+        submission = submissions_by_enrollment.get(enr.id)
         if submission is None:
             skipped.append(f"队伍 {enr.team_id}：未创建提交")
             continue
@@ -158,7 +173,7 @@ async def calculate_results(
             skipped.append(f"队伍 {enr.team_id}：尚无有效评分")
             continue
 
-        team = await session.get(Team, enr.team_id)
+        team = teams_by_id.get(enr.team_id)
         final = aggregate_values(score_values, strategy)
         scored.append((enr.team_id, team.name if team else enr.team_id, final, len(score_values)))
 
@@ -166,17 +181,23 @@ async def calculate_results(
     rank_map = assign_ranks([(t[0], t[2]) for t in scored])
     total_teams = len(scored)
 
-    results: list[CompetitionResult] = []
-    for team_id, team_name, final, count in scored:
-        rank = rank_map.get(team_id)
-        row = (
+    scored_team_ids = [t[0] for t in scored]
+    existing_by_team: dict[str, CompetitionResult] = {}
+    if scored_team_ids:
+        existing_rows = (
             await session.execute(
                 select(CompetitionResult).where(
                     CompetitionResult.competition_id == competition_id,
-                    CompetitionResult.team_id == team_id,
+                    CompetitionResult.team_id.in_(scored_team_ids),
                 )
             )
-        ).scalar_one_or_none()
+        ).scalars().all()
+        existing_by_team = {r.team_id: r for r in existing_rows}
+
+    results: list[CompetitionResult] = []
+    for team_id, team_name, final, count in scored:
+        rank = rank_map.get(team_id)
+        row = existing_by_team.get(team_id)
 
         if row is None:
             row = CompetitionResult(competition_id=competition_id, team_id=team_id)
