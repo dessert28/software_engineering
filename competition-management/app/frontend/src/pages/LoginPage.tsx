@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type CSSProperties } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
 import {
   CheckCircleOutlined,
@@ -45,6 +45,14 @@ export default function LoginPage() {
   return (
     <div className="mmcm-auth-shell">
       <section className="mmcm-auth-showcase mmcm-grid-bg">
+        <div className="mmcm-symbols" aria-hidden>
+          <span style={{ top: '12%', left: '68%', fontSize: 56, '--dur': '11s' } as CSSProperties}>∑</span>
+          <span style={{ top: '30%', left: '86%', fontSize: 40, '--dur': '9s', '--delay': '1.2s' } as CSSProperties}>∫</span>
+          <span style={{ top: '58%', left: '78%', fontSize: 34, '--dur': '13s', '--delay': '0.6s' } as CSSProperties}>π</span>
+          <span style={{ top: '76%', left: '58%', fontSize: 46, '--dur': '10s', '--delay': '2s' } as CSSProperties}>√</span>
+          <span style={{ top: '44%', left: '90%', fontSize: 30, '--dur': '12s', '--delay': '0.3s' } as CSSProperties}>∂</span>
+          <span style={{ top: '86%', left: '84%', fontSize: 38, '--dur': '8.5s', '--delay': '1.6s' } as CSSProperties}>Δ</span>
+        </div>
         <div>
           <Space size={10} align="center">
             <div
@@ -90,7 +98,7 @@ export default function LoginPage() {
           </Typography.Paragraph>
 
           <Space direction="vertical" size={12} style={{ width: '100%' }}>
-            <div className="mmcm-pillar-item">
+            <div className="mmcm-pillar-item" style={{ '--stagger': 0 } as CSSProperties}>
               <ClockCircleOutlined style={{ color: '#38bdf8', fontSize: 18, marginTop: 2 }} />
               <div>
                 <div style={{ fontWeight: 600 }}>72h 一次性提交锁窗</div>
@@ -99,7 +107,7 @@ export default function LoginPage() {
                 </div>
               </div>
             </div>
-            <div className="mmcm-pillar-item">
+            <div className="mmcm-pillar-item" style={{ '--stagger': 1 } as CSSProperties}>
               <CheckCircleOutlined style={{ color: '#2dd4bf', fontSize: 18, marginTop: 2 }} />
               <div>
                 <div style={{ fontWeight: 600 }}>提交前学校审核与防篡改</div>
@@ -108,7 +116,7 @@ export default function LoginPage() {
                 </div>
               </div>
             </div>
-            <div className="mmcm-pillar-item">
+            <div className="mmcm-pillar-item" style={{ '--stagger': 2 } as CSSProperties}>
               <SafetyCertificateOutlined style={{ color: '#a78bfa', fontSize: 18, marginTop: 2 }} />
               <div>
                 <div style={{ fontWeight: 600 }}>MaterialRef 双盲隔离与 AI 防锚定</div>
@@ -117,7 +125,7 @@ export default function LoginPage() {
                 </div>
               </div>
             </div>
-            <div className="mmcm-pillar-item">
+            <div className="mmcm-pillar-item" style={{ '--stagger': 3 } as CSSProperties}>
               <TrophyOutlined style={{ color: '#fbbf24', fontSize: 18, marginTop: 2 }} />
               <div>
                 <div style={{ fontWeight: 600 }}>名额比例划线与边界复审</div>
@@ -135,7 +143,7 @@ export default function LoginPage() {
       </section>
 
       <section className="mmcm-auth-form-pane">
-        <Card className="mmcm-card" style={{ width: '100%', maxWidth: 440 }} styles={{ body: { padding: 32 } }}>
+        <Card className="mmcm-card mmcm-auth-card" style={{ width: '100%', maxWidth: 440 }} styles={{ body: { padding: 32 } }}>
           <Space direction="vertical" size={4} style={{ marginBottom: 24 }}>
             <Typography.Title level={3} style={{ marginBottom: 0 }}>
               账号登录
@@ -160,7 +168,7 @@ export default function LoginPage() {
             >
               <Input.Password prefix={<LockOutlined />} placeholder="Passw0rd!" size="large" />
             </Form.Item>
-            <Button type="primary" htmlType="submit" size="large" block loading={submitting}>
+            <Button type="primary" htmlType="submit" size="large" block loading={submitting} className="mmcm-btn-shine">
               登录平台
             </Button>
           </Form>

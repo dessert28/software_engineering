@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, type CSSProperties } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
 import {
@@ -38,6 +38,7 @@ import { api, type Competition, type CompetitionPayload } from '../api/client'
 import { useAuth } from '../components/AuthContext'
 import CountdownBadge from '../components/CountdownBadge'
 import { stateColor, stateLabel } from '../lib/labels'
+import { useCountUp } from '../lib/useCountUp'
 
 interface CompetitionFormValues {
   title: string
@@ -140,6 +141,11 @@ export default function CompetitionListPage() {
     ['RESULT_PUBLISHED', 'APPEAL', 'ARCHIVED'].includes(c.state),
   ).length
 
+  const totalShown = useCountUp(list.length)
+  const activeShown = useCountUp(activeSubmissionCount)
+  const reviewingShown = useCountUp(reviewingCount)
+  const publishedShown = useCountUp(publishedCount)
+
   const columns: ColumnsType<Competition> = [
     {
       title: '赛事名称',
@@ -238,7 +244,7 @@ export default function CompetitionListPage() {
                 <div className="mmcm-stat-tile">
                   <div style={{ fontSize: 12, color: '#94a3b8' }}>平台赛事总数</div>
                   <div className="mmcm-mono" style={{ fontSize: 22, fontWeight: 700, color: '#fff' }}>
-                    {list.length}
+                    {totalShown}
                   </div>
                 </div>
               </Col>
@@ -246,7 +252,7 @@ export default function CompetitionListPage() {
                 <div className="mmcm-stat-tile">
                   <div style={{ fontSize: 12, color: '#94a3b8' }}>报名 / 提交进行中</div>
                   <div className="mmcm-mono" style={{ fontSize: 22, fontWeight: 700, color: '#38bdf8' }}>
-                    {activeSubmissionCount}
+                    {activeShown}
                   </div>
                 </div>
               </Col>
@@ -254,7 +260,7 @@ export default function CompetitionListPage() {
                 <div className="mmcm-stat-tile">
                   <div style={{ fontSize: 12, color: '#94a3b8' }}>双盲评审 / 复核中</div>
                   <div className="mmcm-mono" style={{ fontSize: 22, fontWeight: 700, color: '#2dd4bf' }}>
-                    {reviewingCount}
+                    {reviewingShown}
                   </div>
                 </div>
               </Col>
@@ -262,7 +268,7 @@ export default function CompetitionListPage() {
                 <div className="mmcm-stat-tile">
                   <div style={{ fontSize: 12, color: '#94a3b8' }}>已发布成绩 / 归档</div>
                   <div className="mmcm-mono" style={{ fontSize: 22, fontWeight: 700, color: '#fbbf24' }}>
-                    {publishedCount}
+                    {publishedShown}
                   </div>
                 </div>
               </Col>
@@ -316,8 +322,8 @@ export default function CompetitionListPage() {
         </Card>
       ) : (
         <Row gutter={[16, 16]}>
-          {list.map((c) => (
-            <Col xs={24} lg={12} key={c.id}>
+          {list.map((c, i) => (
+            <Col xs={24} lg={12} key={c.id} style={{ '--stagger': i } as CSSProperties}>
               <Card className="mmcm-comp-card" loading={isLoading}>
                 <Space direction="vertical" size={12} style={{ width: '100%' }}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>

@@ -311,9 +311,8 @@ export default function AppLayout() {
 
       <Layout>
         <Header
+          className="mmcm-header"
           style={{
-            background: '#ffffff',
-            borderBottom: '1px solid #e5eaf2',
             display: 'flex',
             alignItems: 'center',
             justifyContent: 'space-between',
@@ -377,9 +376,11 @@ export default function AppLayout() {
           </Space>
         </Header>
 
-        <Content style={{ padding: '24px 28px', background: '#f4f6fa' }}>
+        <Content className="mmcm-content" style={{ padding: '24px 28px' }}>
           <div style={{ maxWidth: 1320, margin: '0 auto' }}>
-            <Outlet />
+            <div key={location.pathname} className="mmcm-page-enter">
+              <Outlet />
+            </div>
           </div>
         </Content>
       </Layout>

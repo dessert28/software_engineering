@@ -1,5 +1,6 @@
 import { Suspense, lazy } from 'react'
 import { Navigate, Route, Routes } from 'react-router-dom'
+import { Space, Spin, Typography } from 'antd'
 
 import AppLayout from './components/AppLayout'
 import { useAuth } from './components/AuthContext'
@@ -39,7 +40,16 @@ function RequireRole({ roles, children }: { roles: Role[]; children: React.React
 
 export default function AppRoutes() {
   return (
-    <Suspense fallback={<div style={{ padding: 24 }}>加载中…</div>}>
+    <Suspense
+      fallback={
+        <div style={{ minHeight: '60vh', display: 'grid', placeItems: 'center' }}>
+          <Space direction="vertical" align="center" size={12}>
+            <Spin size="large" />
+            <Typography.Text type="secondary">页面加载中…</Typography.Text>
+          </Space>
+        </div>
+      }
+    >
       <Routes>
         <Route path="/login" element={<LoginPage />} />
         <Route path="/register" element={<RegisterPage />} />
