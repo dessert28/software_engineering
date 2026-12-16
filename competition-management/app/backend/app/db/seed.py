@@ -53,6 +53,8 @@ DEMO_REVIEW_COMPETITION_TITLE = "2026 数学建模校赛评审演示（AI 已分
 
 DEMO_SCHOOL_REVIEW_COMPETITION_TITLE = "2026 全国大学生数学建模校际选拔赛（含学校审核）"
 
+DEMO_REGISTRATION_COMPETITION_TITLE = "2026 数学建模冬季邀请赛（报名组队中）"
+
 SEED_USERS = [
     ("admin@example.edu", "赛事管理员", Role.ADMIN, "浙江树人学院"),
     ("teacher@example.edu", "李指导", Role.TEACHER, "浙江树人学院"),
@@ -897,6 +899,78 @@ async def seed_demo_review_competition(session: AsyncSession) -> bool:
     return True
 
 
+async def seed_demo_registration_competition(session: AsyncSession) -> bool:
+    """幂等写入一场报名开放（REGISTRATION_OPEN）的演示赛，报名窗口覆盖当前时间。
+
+    用于体验报名组队主链路：队长建队 → 邀请码入队 → 提交报名 → 资格审核。
+    """
+    exists = (
+        await session.execute(
+            select(Competition).where(Competition.title == DEMO_REGISTRATION_COMPETITION_TITLE)
+        )
+    ).scalar_one_or_none()
+    if exists is not None:
+        return False
+
+    rule = (
+        await session.execute(select(RuleProfile).order_by(RuleProfile.created_at))
+    ).scalars().first()
+    if rule is None:
+        rule = RuleProfile(
+            name="校赛标准评分细则",
+            version=1,
+            rubric_json=json.dumps(
+                {"items": RUBRIC_ITEMS, "trim_high": 0, "trim_low": 0}, ensure_ascii=False
+            ),
+            aggregation="MEAN",
+        )
+        session.add(rule)
+        await session.flush()
+
+    admin = (
+        await session.execute(select(User).where(User.email == "admin@example.edu"))
+    ).scalar_one_or_none()
+
+    now = datetime.now(UTC)
+    comp = Competition(
+        title=DEMO_REGISTRATION_COMPETITION_TITLE,
+        edition="2026 冬季",
+        organizer="数学建模竞赛组委会",
+        description=(
+            "处于报名开放状态的演示赛：报名窗口覆盖当前时间，"
+            "可直接体验创建队伍、邀请码组队与报名资格审核。赛题将于竞赛开始阶段发布。"
+        ),
+        state=CompetitionState.REGISTRATION_OPEN.value,
+        min_team_size=2,
+        max_team_size=3,
+        registration_opens_at=now - timedelta(days=2),
+        registration_closes_at=now + timedelta(days=10),
+        submission_opens_at=now + timedelta(days=12),
+        submission_closes_at=now + timedelta(days=15),
+        rule_profile_id=rule.id,
+        created_by=admin.id if admin else None,
+    )
+    session.add(comp)
+    await session.flush()
+
+    session.add(
+        Announcement(
+            competition_id=comp.id,
+            title="【报名通知】2026 冬季邀请赛报名通道已开启，请组队报名",
+            body=(
+                "各位参赛同学：\n\n"
+                "本届冬季邀请赛已开放报名。每队 2–3 人，由队长创建队伍后凭邀请码邀请队员，"
+                "组队完成后请在报名截止前提交报名，等待资格审核。"
+            ),
+            visible_to="ALL",
+            is_withdrawn=False,
+            published_by=admin.id if admin else None,
+        )
+    )
+    await session.flush()
+    return True
+
+
 async def seed_if_empty(session: AsyncSession) -> dict[str, int]:
     created = {"users": 0, "competitions": 0, "rules": 0}
 
@@ -960,6 +1034,9 @@ async def seed_if_empty(session: AsyncSession) -> dict[str, int]:
         created["competitions"] += 1
 
     if await seed_demo_school_review_competition(session):
+        created["competitions"] += 1
+
+    if await seed_demo_registration_competition(session):
         created["competitions"] += 1
 
     await seed_demo_notifications(session)
