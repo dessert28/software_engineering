@@ -274,14 +274,14 @@ cd app\backend
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-当前 **259 个测试函数**（25 个测试文件），覆盖规则、全链路集成、匿名性对抗、契约回归、存储、AI 预评级、学校审核、申诉、通知、统计、导出、协作、账号/规则、文档解析/OCR、外部通知、分页搜索、Alembic 迁移、暂停/自动推进、公告可见性、成绩发布/申诉联动、令牌安全、队伍邀请/导师确认、导出恢复与后台任务队列：
+当前 **270 个测试函数**（26 个测试文件），覆盖规则、全链路集成、匿名性对抗、契约回归、存储、AI 预评级、学校审核、申诉、通知、统计、导出、协作、账号/规则、文档解析/OCR、外部通知、分页搜索、Alembic 迁移、暂停/自动推进、公告可见性、成绩发布/申诉联动、令牌安全、队伍邀请/导师确认、导出恢复、后台任务队列与成绩汇总查询预算：
 
 | 文件 | 测什么 | 数量 |
 |---|---|---|
-| `tests/test_rules.py` | 纯函数层：状态机、加权计算、聚合策略、并列名次、细则契约 | 25 |
+| `tests/test_rules.py` | 纯函数层：状态机、加权计算、聚合策略、并列名次、细则契约（含 PC-06 分值范围校验） | 27 |
 | `tests/test_flow.py` | 全链路集成：走真实 HTTP 请求，覆盖正向流程与 403/409/415/422 负向边界 | 41 |
 | `tests/test_anonymity.py` | 匿名评审的**对抗性**边界：专家之间的越权、身份反推、评分不可变 | 10 |
-| `tests/test_contract.py` | 回归基线：12 状态、权重合计 100、AI 不进加权、匿名 schema 无身份字段 | 21 |
+| `tests/test_contract.py` | 回归基线：12 状态、权重合计 100、AI 不进加权、匿名 schema 无身份字段 | 24 |
 | `tests/test_storage.py` | 存储层：流式写入、超限清理、md5 去重 | 10 |
 | `tests/test_completion.py` | 账号与改密、规则档案、复核进汇总、归档快照、申诉附件/窗口、特批提交、队伍维护、专家进度、定时通知 | 13 |
 | `tests/test_document_ocr.py` | DOCX/PDF 文本提取、扫描件入 OCR 队列、OCR 回填/失败/重试、旧版 .doc | 3 |
@@ -292,7 +292,8 @@ cd app\backend
 | `tests/test_auth_security.py` | refresh 轮换与复用拒绝、登出吊销、登录限流、密码强度策略 | 4 |
 | `tests/test_teams_export_stats.py` | 邀请码加入/容量、导师确认绑定、ZIP 归档包、归档恢复副本、统计时间范围/分布 | 4 |
 | `tests/test_jobs_ocr.py` | 持久化队列成功/重试/任务 API、Windows 真实 OCR 后台识别回填、引擎禁用失败与重试恢复 | 3 |
-| 其余模块测试 | AI 预评级、学校审核、申诉、通知、统计、导出、协作、评审运营、演示闭环 | 111 |
+| `tests/test_results_query_budget.py` | 成绩汇总 SELECT 预算（OP-01：10 队 ≤10 条，改前 38 条） | 1 |
+| 其余模块测试 | AI 预评级、学校审核、申诉、通知、统计、导出、协作、评审运营、演示闭环 | 116 |
 
 ### 后台任务 worker 与 OCR 引擎
 
@@ -352,7 +353,7 @@ cd app\backend
 | 审计 | 记录到 `CREATE/LOGIN/PUBLISH/SCORE/SUBMIT/TRANSITION/UPDATE` 七类动作 |
 | 冷启动 | 全新临时目录（库和上传目录都不存在）→ 自动建嵌套目录 → 建表 → 种子 3 用户/1 赛事 → 登录/查赛事/读细则全部 200 |
 
-前端 `pnpm exec tsc --noEmit` 无错误，`vite build` 产出 1.2 MB（gzip 379 KB）。
+前端 `pnpm exec tsc --noEmit` 无错误；`vite build` 在 OP-02 优化前为单个主入口 1,587,847 B，优化后主入口 836,513 B + 43 个 JS chunk（含 17 个页面懒加载 chunk）+ 1 个 CSS。
 
 ### 已验证 / 未验证的边界
 
@@ -360,12 +361,23 @@ cd app\backend
 
 ---
 
+## 实验四五交付与优化记录
+
+实验四、五过程交付物与报告见 [exp4/README.md](../../experiments/exp4/README.md)：
+
+- **PC-06 修复（v2）**：`services/rules.py::aggregate_values` 增加 `0..100` 分值范围校验，越界抛 `ValueError`。
+- **OP-01 优化（v3）**：`routers/results.py::calculate_results` 消除 N+1 查询，10 队汇总 SELECT 38 → 10，新增 `tests/test_results_query_budget.py`。
+- **OP-02 优化（v3）**：`frontend/src/App.tsx` 17 个页面改为路由懒加载 + `Suspense`，主入口 1,587,847 B → 836,513 B，JS 产物 1 → 43 个 chunk。
+- **已知问题**：`ruff check app` 存在 331 条基线 lint 项（B008 等），本次未修改非范围代码；`docker compose up` 仍未本机实跑；部署形态为 SQLite + 本地存储 + `background_jobs` worker（PC-10）。
+
+---
+
 ## 下一步
 
-按 [实验三](../../experiments/exp3-OOD架构与MVP/README.md) 的遗留问题清单推进：
+后续可推进的方向：
 
-1. 补 `MaterialRef`，把匿名评审的映射关系正式建模（当前用 `material_ref` 随机串临时实现）
-2. `ReviewTask` 与 `ScoreRecord` 是否合并，给出结论
-3. 补 P1 功能：申诉、导出、通知
-4. 换 PostgreSQL + MinIO，跑一遍压测
-5. 前端按路由做代码分割（当前打包成单个 chunk）
+1. 清理基线 ruff lint 项（B008 `Depends` 默认参数、UP012/UP037、F401 等）
+2. 换 PostgreSQL + MinIO，跑一遍压测
+3. 按需引入 AntD 组件或拆公共依赖，继续降低前端主入口体积
+4. 接入 Redis/Celery 替换 `background_jobs` 表 worker（生产形态）
+5. 在具备 Docker 环境的主机验证 `docker compose up`

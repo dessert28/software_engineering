@@ -1,0 +1,216 @@
+:root {
+  --mmcm-navy: #0b192c;
+  --mmcm-navy-soft: #132946;
+  --mmcm-primary: #1e40af;
+  --mmcm-accent: #0d9488;
+  --mmcm-gold: #d97706;
+  --mmcm-bg: #f4f6fa;
+  --mmcm-surface: #ffffff;
+  --mmcm-border: #e5eaf2;
+  --mmcm-text: #0f172a;
+  --mmcm-muted: #64748b;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background-color: var(--mmcm-bg);
+  color: var(--mmcm-text);
+  font-family:
+    -apple-system,
+    BlinkMacSystemFont,
+    'PingFang SC',
+    'Microsoft YaHei',
+    'Segoe UI',
+    Roboto,
+    'Helvetica Neue',
+    Arial,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+.mmcm-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 学术坐标系底纹 */
+.mmcm-grid-bg {
+  background-color: var(--mmcm-navy);
+  background-image:
+    radial-gradient(circle at 88% 18%, rgba(13, 148, 136, 0.24), transparent 46%),
+    radial-gradient(circle at 12% 88%, rgba(59, 130, 246, 0.22), transparent 52%),
+    linear-gradient(rgba(255, 255, 255, 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgba(255, 255, 255, 0.045) 1px, transparent 1px);
+  background-size: auto, auto, 28px 28px, 28px 28px;
+}
+
+.mmcm-hero-banner {
+  border-radius: 16px;
+  padding: 24px 28px;
+  color: #f8fafc;
+  position: relative;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 14px 34px -18px rgba(11, 25, 44, 0.55);
+}
+
+.mmcm-hero-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  color: #e2e8f0;
+}
+
+.mmcm-stat-tile {
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  padding: 12px 14px;
+  backdrop-filter: blur(6px);
+}
+
+.mmcm-card {
+  border-radius: 14px !important;
+  border: 1px solid var(--mmcm-border) !important;
+  box-shadow: 0 4px 18px -12px rgba(15, 23, 42, 0.18) !important;
+}
+
+.mmcm-comp-card {
+  border-radius: 14px !important;
+  border: 1px solid var(--mmcm-border) !important;
+  transition: transform 0.18s ease, box-shadow 0.18s ease, border-color 0.18s ease;
+  height: 100%;
+}
+
+.mmcm-comp-card:hover {
+  transform: translateY(-2px);
+  border-color: #bfdbfe !important;
+  box-shadow: 0 14px 28px -16px rgba(30, 64, 175, 0.25) !important;
+}
+
+.mmcm-countdown-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid transparent;
+}
+
+.mmcm-countdown-pill--normal {
+  background: #eff6ff;
+  color: #1e40af;
+  border-color: #bfdbfe;
+}
+
+.mmcm-countdown-pill--warn {
+  background: #fffbeb;
+  color: #b45309;
+  border-color: #fde68a;
+}
+
+.mmcm-countdown-pill--danger {
+  background: #fef2f2;
+  color: #b91c1c;
+  border-color: #fecaca;
+}
+
+/* 暗色学术侧栏导航 */
+.mmcm-sider {
+  background: var(--mmcm-navy) !important;
+  border-right: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.mmcm-sider .ant-layout-sider-trigger {
+  background: #081220 !important;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.mmcm-sider .ant-menu-dark {
+  background: transparent !important;
+}
+
+.mmcm-sider .ant-menu-dark .ant-menu-item-group-title {
+  color: rgba(148, 163, 184, 0.78);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  padding-top: 14px;
+  padding-bottom: 4px;
+}
+
+.mmcm-sider .ant-menu-dark .ant-menu-item {
+  margin-inline: 10px;
+  width: calc(100% - 20px);
+  border-radius: 8px;
+}
+
+.mmcm-sider .ant-menu-dark .ant-menu-item-selected {
+  background: linear-gradient(90deg, #1e40af 0%, #2563eb 100%) !important;
+  box-shadow: 0 6px 14px -8px rgba(37, 99, 235, 0.9);
+}
+
+/* 登录/注册分栏 */
+.mmcm-auth-shell {
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: minmax(360px, 1.08fr) minmax(380px, 1fr);
+  background: var(--mmcm-bg);
+}
+
+.mmcm-auth-showcase {
+  padding: 44px 48px;
+  color: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  position: relative;
+  overflow: hidden;
+}
+
+.mmcm-auth-form-pane {
+  display: grid;
+  place-items: center;
+  padding: 32px 24px;
+  background: radial-gradient(circle at top right, #eef3ff 0%, #f4f6fa 60%);
+}
+
+.mmcm-pillar-item {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.mmcm-score-preview-bar {
+  background: linear-gradient(135deg, #0b192c 0%, #1e3a8a 100%);
+  color: #f8fafc;
+  border-radius: 12px;
+  padding: 14px 18px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+@media (max-width: 960px) {
+  .mmcm-auth-shell {
+    grid-template-columns: 1fr;
+  }
+  .mmcm-auth-showcase {
+    display: none;
+  }
+}
