@@ -5,8 +5,9 @@
 2. 边界判定用规则 —— 五条触发规则全部确定性，阈值取自 rule_profile；
 3. 防锚定 —— 专家端只读风险标记，不暴露分数（由路由层保证）；
 4. 可复现 —— (version_id, model_id, prompt_version, input_hash) 唯一键幂等；
-5. 失败可降级 —— FAILED/SKIPPED 即「无 AI 参考」，人工流程照常；
-6. 输出强校验 —— Pydantic 校验失败写 FAILED，绝不降级成自由文本。
+5. 每篇都有结果 —— 已提交作品一律给出参考分：正文可提取的进 L2 深评（不再按风险标记跳过），
+   正文暂不可提取、模型失败或预算用尽时按 L1 规则兜底给出参考分（非模型结论）；人工流程照常；
+6. 输出强校验 —— Pydantic 校验失败不算模型结论，降级为规则兜底分，绝不把自由文本当结果。
 
 L1 粗筛用规则提取轻量特征（章节齐备度/图表数/公式数/页数异常），覆盖全部版本；
 L2 深评只在边界带与候选上跑。provider 可插拔：
@@ -35,6 +36,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.core.constants import (
+    DEFAULT_AI_MODEL_ID,
     DEFAULT_AI_RULE_VERSION,
     DEFAULT_AI_THRESHOLDS,
     RUBRIC_ITEMS,
@@ -218,12 +220,17 @@ def compute_input_hash(
 def should_run_l2(
     features: L1Features, flags: list[RiskFlag], thresholds: dict[str, float]
 ) -> tuple[bool, str]:
-    """L2 只覆盖边界带与候选：正文不足转人工核实，无风险信号不浪费预算。"""
-    if not features.text_extractable or features.char_count < int(thresholds["l2_min_page_chars"]):
-        return False, "正文不可提取或长度不足，转人工核实（无 AI 参考）"
-    if len(flags) >= int(thresholds["l2_risk_candidate"]):
+    """L2 覆盖全部已提交作品：不再按风险标记数量或字数门槛跳过，保证每篇都有参考分。
+
+    只有正文完全不可提取（如扫描件待 OCR）时才不调模型，由调用方按 L1 规则兜底给分。
+    ``thresholds`` 保留参数仅为兼容旧版本 rule_profile 中的阈值键。
+    """
+    del thresholds
+    if not features.text_extractable:
+        return False, "正文暂不可提取（扫描件或解析失败），按 L1 规则兜底给出参考分（非模型结论）"
+    if flags:
         return True, f"命中 {len(flags)} 个 L1 风险标记，进入 L2 结构化深评"
-    return False, "L1 未发现风险信号，跳过 L2 以控制预算"
+    return True, "L1 未发现风险标记，仍进入 L2 结构化深评（每篇作品都要有评级结果）"
 
 
 # ───────────────────── LLM 提示词与输出后处理（各 provider 共用）─────────────────────
@@ -595,7 +602,7 @@ async def provider_status() -> dict[str, object]:
                 f"可执行 ollama pull {settings.ai_ollama_model}"
             )
         return status
-    status["detail"] = "OpenAI 兼容端点（调用失败时按规则降级为「无 AI 参考」）"
+    status["detail"] = "OpenAI 兼容端点（调用失败时按 L1 规则兜底给出参考分）"
     return status
 
 
@@ -610,7 +617,12 @@ async def assess_version(
     *,
     provider: AIProvider | None = None,
 ) -> AIReviewRecord:
-    """对单个版本做 L1→L2 预评级，幂等复用；失败写 FAILED 不抛给调用方。
+    """对单个版本做 L1→L2 预评级，幂等复用；任何情况下都尽量给出参考分，不向调用方抛模型异常。
+
+    - 正文可提取：一律调用当前 provider 做 L2 深评（不再按风险标记/字数跳过）；
+    - 正文不可提取、模型调用/校验失败或预算用尽：按 L1 规则兜底给出参考分（evaluation_level=L1，
+      低置信度，level_reason 说明原因），保证每篇已提交作品都有评级结果；
+    - 仅 L2 模型成功或「正文不可提取的规则兜底」视为终态直接复用；模型失败的 L1 兜底记录下次会重试升级。
 
     ``provider`` 显式传入时覆盖全局配置（种子演示数据固定用启发式，避免启动时调用真实模型）；
     model_id 与幂等键随实际 provider 走，不同模型的评估结果各自留档、互不覆盖。
@@ -633,6 +645,7 @@ async def assess_version(
     else:
         text = read_extractable_text(blob)
     features, flags = extract_l1(text, blob.original_name)
+    run_l2, reason = should_run_l2(features, flags, thresholds)
     input_hash = compute_input_hash(version, blob, text, prompt_version, rule_version, thresholds)
 
     existing = (
@@ -645,8 +658,14 @@ async def assess_version(
             )
         )
     ).scalar_one_or_none()
-    if existing and existing.status in (AIReviewStatus.SUCCEEDED.value, AIReviewStatus.SKIPPED.value):
-        return existing  # 幂等：同一输入直接返回，不重复花钱
+    # 幂等：模型深评成功，或正文不可提取时已按规则兜底 → 直接复用；旧 SKIPPED/FAILED/模型失败的兜底会重算
+    already_final = (
+        existing is not None
+        and existing.status == AIReviewStatus.SUCCEEDED.value
+        and (existing.evaluation_level == EvaluationLevel.L2.value or not run_l2)
+    )
+    if already_final and existing is not None:
+        return existing
 
     record = existing or AIReviewRecord(
         version_id=version_id,
@@ -664,15 +683,37 @@ async def assess_version(
     if existing is None:
         session.add(record)
 
-    run_l2, reason = should_run_l2(features, flags, thresholds)
-    record.level_reason = reason
+    def _store(assessment: PreAssessment, level: EvaluationLevel) -> None:
+        record.suggested_score = compute_total(
+            {d.code: d.score for d in assessment.dimensions}, rubric
+        )
+        record.confidence = assessment.confidence
+        record.dimension_json = json.dumps(
+            [d.model_dump(mode="json") for d in assessment.dimensions],
+            ensure_ascii=False,
+        )
+        # 风险标记 = 确定性 L1 标记 ∪ 模型补充的合法标记（finalize 已做校验与合并）
+        record.risk_flags_json = json.dumps(
+            [f.model_dump(mode="json") for f in assessment.risk_flags], ensure_ascii=False
+        )
+        record.evaluation_level = level.value
+        record.status = AIReviewStatus.SUCCEEDED.value
+
+    async def _apply_rule_fallback(confidence_cap: float, detail: str) -> None:
+        """确定性兜底：模型不可用/预算用尽/正文不可提取时，用离线启发式给出一份真实存在的参考分。"""
+        baseline = await HeuristicProvider(DEFAULT_AI_MODEL_ID).assess(
+            text=text, rubric=rubric, flags=flags
+        )
+        baseline = baseline.model_copy(
+            update={"confidence": round(min(baseline.confidence, confidence_cap), 4)}
+        )
+        _store(baseline, EvaluationLevel.L1)
+        record.level_reason = detail[:500]
+
     now = datetime.now(UTC)
 
     if not run_l2:
-        record.status = AIReviewStatus.SKIPPED.value
-        record.suggested_score = None
-        record.confidence = None
-        record.dimension_json = None
+        await _apply_rule_fallback(0.35, reason)
     else:
         today_start = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
         used_today = (
@@ -681,6 +722,7 @@ async def assess_version(
                 .select_from(AIReviewRecord)
                 .where(
                     AIReviewRecord.status == AIReviewStatus.SUCCEEDED.value,
+                    AIReviewRecord.evaluation_level == EvaluationLevel.L2.value,
                     AIReviewRecord.assessed_at.is_not(None),
                     AIReviewRecord.assessed_at >= today_start,
                     AIReviewRecord.id != record.id,
@@ -688,37 +730,24 @@ async def assess_version(
             )
         ).scalar_one()
         if int(used_today) >= int(settings.ai_daily_budget):
-            record.status = AIReviewStatus.SKIPPED.value
-            record.level_reason = "今日 AI 预算已用尽，跳过 L2（无 AI 参考）"
-            record.suggested_score = None
-            record.confidence = None
-            record.dimension_json = None
+            # 预算只约束真实模型调用；不跳过，按规则兜底保证仍有参考分
+            await _apply_rule_fallback(
+                0.35, "今日 AI 预算已用尽，未调用模型，按 L1 规则兜底给出参考分（非模型结论）"
+            )
         else:
             try:
                 active_provider = provider or get_provider()
                 async with _get_ai_semaphore():
                     assessment = await active_provider.assess(text=text, rubric=rubric, flags=flags)
-                record.suggested_score = compute_total(
-                    {d.code: d.score for d in assessment.dimensions}, rubric
-                )
-                record.confidence = assessment.confidence
-                record.dimension_json = json.dumps(
-                    [d.model_dump(mode="json") for d in assessment.dimensions],
-                    ensure_ascii=False,
-                )
-                # 风险标记 = 确定性 L1 标记 ∪ 模型补充的合法标记（finalize 已做校验与合并）
-                record.risk_flags_json = json.dumps(
-                    [f.model_dump(mode="json") for f in assessment.risk_flags], ensure_ascii=False
-                )
-                record.evaluation_level = EvaluationLevel.L2.value
-                record.status = AIReviewStatus.SUCCEEDED.value
+                _store(assessment, EvaluationLevel.L2)
+                record.level_reason = reason
             except (ValidationError, ValueError, httpx.HTTPError, KeyError, TypeError, json.JSONDecodeError) as exc:
-                # 强校验失败即降级：保留 L1 特征与风险标记，分数留空
-                record.status = AIReviewStatus.FAILED.value
-                record.error_message = f"L2 评估失败，转无 AI 参考模式：{exc}"[:500]
-                record.suggested_score = None
-                record.confidence = None
-                record.dimension_json = None
+                # 模型失败不写「无 AI 参考」：降级为规则兜底分，并保留失败原因；下次重跑会重试模型
+                record.error_message = f"L2 模型调用失败：{exc}"[:500]
+                await _apply_rule_fallback(
+                    0.45,
+                    f"模型调用或输出校验失败，已按 L1 规则兜底给出参考分（非模型结论）：{exc}",
+                )
 
     record.assessed_at = now
     await session.flush()
@@ -735,7 +764,7 @@ async def assess_version(
             "level": record.evaluation_level,
             "score": record.suggested_score,
         },
-        reason=reason,
+        reason=record.level_reason or reason,
     )
     return record
 

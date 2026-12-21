@@ -219,7 +219,7 @@ SCORE_MAX = 100
 
 # ─────────────── AI 预评级 / 分流（tech-stack-python §10）───────────────
 class AIReviewStatus(StrEnum):
-    """预评级留档状态。FAILED/SKIPPED 都视为「无 AI 参考」，人工流程照常。"""
+    """预评级留档状态。现行策略下每篇都有评级结果；SKIPPED 仅为历史留档兼容保留。"""
 
     PENDING = "PENDING"
     SUCCEEDED = "SUCCEEDED"
@@ -268,8 +268,8 @@ DEFAULT_AI_THRESHOLDS: dict[str, float] = {
     "ai_human_gap": 20.0,
     "low_confidence": 0.6,
     "award_boundary": 3.0,
-    "l2_min_page_chars": 200,       # L1 文本量低于此值不进 L2（转 OCR_REQUIRED）
-    "l2_risk_candidate": 1,         # 命中风险标记数 >= N 进入 L2
+    "l2_min_page_chars": 200,       # 保留兼容旧 rule_profile；现行策略不再按字数跳过 L2
+    "l2_risk_candidate": 1,         # 保留兼容旧 rule_profile；现行策略全部作品都进 L2
 }
 
 # 预评级提示词与规则版本：幂等键的组成部分，改动即视为新一次评估

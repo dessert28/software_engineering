@@ -361,7 +361,8 @@ export default function AIPreAssessmentPage() {
           AI 预评级
         </Typography.Title>
         <Typography.Text type="secondary">
-          AI 作为分流路由器：先用规则粗筛（L1），必要时由当前 AI 模型做结构化深评（L2），再由确定性规则触发人工复审。
+          作品正式提交后自动预评级：规则粗筛（L1）后由当前 AI 模型做结构化深评（L2），正文不可提取或模型不可用时按 L1
+          规则兜底给出参考分，每篇提交都有评级结果；复审触发仍由确定性规则判定。
         </Typography.Text>
       </div>
 
@@ -371,7 +372,8 @@ export default function AIPreAssessmentPage() {
         message="AI 预评级仅作分流参考"
         description={
           <span>
-            所有 AI 结论的 authority=ADVISORY，分数（如有）仅供参考、<strong>永不进入最终成绩</strong>
+            全部已提交作品都会给出参考分（模型深评为 L2，正文缺失或模型失败时按 L1 规则兜底给分）；所有 AI
+            结论的 authority=ADVISORY，分数仅供参考、<strong>永不进入最终成绩</strong>
             ；复审触发由确定性规则产生，而非 AI 直接判定。评审专家端仅展示风险提示、不展示 AI 分数以避免锚定。
           </span>
         }

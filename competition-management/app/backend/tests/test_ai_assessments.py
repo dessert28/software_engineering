@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 import pytest_asyncio
@@ -19,6 +20,7 @@ from app.core.constants import (
     ReviewTaskStatus,
     ScoreAuthority,
     SubmissionStatus,
+    TeamMemberRole,
 )
 from app.db.session import SessionLocal
 from app.models import (
@@ -31,6 +33,7 @@ from app.models import (
     Submission,
     SubmissionVersion,
     Team,
+    TeamMember,
     User,
 )
 from app.services.storage import get_storage
@@ -476,7 +479,7 @@ async def test_missing_task_and_escalation_returns_404(
     assert patch.status_code == 404
 
 
-async def test_daily_budget_zero_skips_l2(
+async def test_daily_budget_zero_uses_rule_fallback_score(
     client: AsyncClient,
     admin_headers: dict[str, str],
     ai_data: dict[str, str],
@@ -490,10 +493,16 @@ async def test_daily_budget_zero_skips_l2(
         headers=admin_headers,
     )
     assert resp.status_code == 200, resp.text
-    records = resp.json()["records"]
+    data = resp.json()
+    assert data["total"] == 1 and data["succeeded"] == 1
+    records = data["records"]
     assert records
-    assert all(r["status"] == "SKIPPED" for r in records)
-    assert all(r["suggested_score"] is None for r in records)
+    # 预算用尽不跳过：仍按 L1 规则兜底给出参考分，保证每篇都有评级结果
+    assert all(r["status"] == "SUCCEEDED" for r in records)
+    assert all(r["evaluation_level"] == "L1" for r in records)
+    assert all(r["suggested_score"] is not None for r in records)
+    assert all(r["confidence"] is not None and r["confidence"] <= 0.35 for r in records)
+    assert all("预算已用尽" in (r["level_reason"] or "") for r in records)
 
 
 # ───────────────────── 6. 本地 Ollama 模型接入 ─────────────────────
@@ -607,3 +616,233 @@ async def test_ai_status_endpoint_reports_model_and_permissions(
     assert body["reachable"] is True
     assert body["available_models"] == ["qwen3:8b", "deepseek-r1:7b"]
     assert body["prompt_version"]
+
+
+# ───────────────────── 7. 每篇提交都必须有评级结果 ─────────────────────
+def _clean_paper_text() -> str:
+    """规范论文：7 个标准章节、图表与公式齐备、页数在 3~40 之间，L1 不会命中任何风险标记。"""
+    paragraph = (
+        "本文围绕城市共享单车潮汐调度问题展开分析，结合站点历史骑行数据建立需求预测与路径优化模型，"
+        "并通过灵敏度分析检验参数扰动对调度成本的影响，结果显示所提方法能够有效降低高峰时段缺车率。"
+    )
+    body = (
+        "一、摘要\n" + paragraph + "\n"
+        "二、问题重述\n" + paragraph + "\n"
+        "三、模型假设\n" + paragraph + "\n"
+        "四、模型建立\n"
+        "记需求函数为 $d_t = a + b t$。\n"
+        "调度成本为 $C = \\sum_i c_i x_i$。\n"
+        "约束条件为 $x_i \\ge 0$。\n"
+        "图1 给出了需求预测曲线，图2 给出了调度路线示意。\n" + paragraph + "\n"
+        "五、模型求解\n" + paragraph + "\n"
+        "六、模型检验\n" + paragraph + "\n"
+        "七、结论\n" + paragraph + "\n"
+    )
+    return body + paragraph * 40
+
+
+async def _make_extra_submission(
+    *, parse_status: str = "PARSED", with_text: bool = True
+) -> dict[str, str]:
+    """直接造一份已提交作品（用于边界场景）：可指定正文是否可提取。"""
+    text = _clean_paper_text()
+    async with SessionLocal() as session:
+        comp = Competition(title=f"补评级测试赛事-{uuid.uuid4().hex[:6]}", state="DRAFT")
+        session.add(comp)
+        await session.flush()
+        team = Team(name="补评级测试队", competition_id=comp.id)
+        session.add(team)
+        await session.flush()
+        enr = Enrollment(
+            competition_id=comp.id, team_id=team.id, status=EnrollmentStatus.APPROVED.value
+        )
+        session.add(enr)
+        await session.flush()
+        sub = Submission(enrollment_id=enr.id, status=SubmissionStatus.SUBMITTED.value)
+        session.add(sub)
+        await session.flush()
+        blob = await _make_blob(session, text, "extra")
+        version = SubmissionVersion(
+            submission_id=sub.id,
+            version_no=1,
+            blob_id=blob.id,
+            parsed_text=text if with_text else None,
+            parse_status=parse_status,
+        )
+        session.add(version)
+        await session.flush()
+        sub.current_version_id = version.id
+        await session.commit()
+        return {
+            "competition_id": comp.id,
+            "submission_id": sub.id,
+            "version_id": version.id,
+        }
+
+
+async def test_paper_without_risk_flags_still_gets_l2_rating(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+) -> None:
+    """旧逻辑下无风险标记会 SKIPPED 拿不到分数；现在必须照常进入 L2 给出参考分。"""
+    data = await _make_extra_submission()
+    resp = await client.post(
+        f"/api/submissions/{data['submission_id']}/ai-assessment",
+        headers=admin_headers,
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "SUCCEEDED"
+    assert body["evaluation_level"] == "L2"
+    assert body["suggested_score"] is not None
+    assert body["confidence"] is not None
+    assert body["risk_flags"] == []
+    assert "未发现风险标记" in (body["level_reason"] or "")
+
+
+async def test_unextractable_paper_gets_rule_fallback_rating(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+) -> None:
+    """扫描件/待 OCR 作品正文暂不可提取：也要有 L1 规则兜底参考分，且标记 OCR_REQUIRED。"""
+    data = await _make_extra_submission(parse_status="OCR_REQUIRED", with_text=False)
+    resp = await client.post(
+        f"/api/submissions/{data['submission_id']}/ai-assessment",
+        headers=admin_headers,
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["status"] == "SUCCEEDED"
+    assert body["evaluation_level"] == "L1"
+    assert body["suggested_score"] is not None
+    assert body["confidence"] is not None and body["confidence"] <= 0.35
+    assert "兜底" in (body["level_reason"] or "")
+    assert "OCR_REQUIRED" in [f["code"] for f in body["risk_flags"]]
+
+    # 正文不可提取的兜底属于终态：重复调用幂等复用同一条记录
+    again = await client.post(
+        f"/api/submissions/{data['submission_id']}/ai-assessment",
+        headers=admin_headers,
+    )
+    assert again.status_code == 200, again.text
+    assert again.json()["id"] == body["id"]
+
+
+async def test_llm_failure_falls_back_to_rule_score_then_retry_upgrades(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    ai_data: dict[str, str],
+    monkeypatch,
+) -> None:
+    """模型调用失败不再写「无 AI 参考」：先给规则兜底分，模型恢复后重跑原地升级为 L2。"""
+    import httpx
+
+    from app.core.config import settings
+    from app.services import ai
+
+    monkeypatch.setattr(settings, "ai_provider", "ollama")
+    monkeypatch.setattr(settings, "ai_model_id", "")
+    monkeypatch.setattr(settings, "ai_ollama_model", "qwen3:8b")
+
+    async def broken_assess(self, *, text, rubric, flags):
+        raise httpx.ConnectError("ollama is down")
+
+    monkeypatch.setattr(ai.OllamaProvider, "assess", broken_assess)
+
+    url = f"/api/submissions/{ai_data['submission_id']}/ai-assessment"
+    first = await client.post(url, headers=admin_headers)
+    assert first.status_code == 200, first.text
+    degraded = first.json()
+    assert degraded["status"] == "SUCCEEDED"
+    assert degraded["evaluation_level"] == "L1"
+    assert degraded["suggested_score"] is not None
+    assert degraded["confidence"] is not None and degraded["confidence"] <= 0.45
+    assert "兜底" in (degraded["level_reason"] or "")
+    assert "模型调用失败" in (degraded["error_message"] or "")
+
+    async def working_assess(self, *, text, rubric, flags):
+        return ai.PreAssessment(
+            dimensions=[
+                ai.DimensionScore(
+                    code="modeling", score=80.0, evidence=[ai.Evidence(page=1, quote=text[:20])]
+                ),
+                ai.DimensionScore(
+                    code="solving", score=70.0, evidence=[ai.Evidence(page=1, quote=text[:20])]
+                ),
+                ai.DimensionScore(
+                    code="writing", score=60.0, evidence=[ai.Evidence(page=1, quote=text[:20])]
+                ),
+            ],
+            confidence=0.75,
+            risk_flags=flags,
+        )
+
+    monkeypatch.setattr(ai.OllamaProvider, "assess", working_assess)
+    second = await client.post(url, headers=admin_headers)
+    assert second.status_code == 200, second.text
+    upgraded = second.json()
+    assert upgraded["id"] == degraded["id"]
+    assert upgraded["status"] == "SUCCEEDED"
+    assert upgraded["evaluation_level"] == "L2"
+    assert upgraded["suggested_score"] == pytest.approx(80 * 0.4 + 70 * 0.4 + 60 * 0.2)
+    assert upgraded["error_message"] is None
+
+
+async def test_submit_paper_automatically_creates_rating(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    captain_headers: dict[str, str],
+) -> None:
+    """任意赛事中队长正式提交论文，提交接口自动完成预评级，无需管理员手点。"""
+    async with SessionLocal() as session:
+        captain = (
+            await session.execute(select(User).where(User.email == "captain@test.edu"))
+        ).scalar_one()
+        now = datetime.now(UTC)
+        comp = Competition(
+            title="自动预评级提交测试",
+            state="SUBMISSION_OPEN",
+            submission_opens_at=now - timedelta(days=1),
+            submission_closes_at=now + timedelta(days=1),
+        )
+        session.add(comp)
+        await session.flush()
+        team = Team(name="自动评级测试队", competition_id=comp.id)
+        session.add(team)
+        await session.flush()
+        session.add(
+            TeamMember(
+                team_id=team.id,
+                user_id=captain.id,
+                role_in_team=TeamMemberRole.CAPTAIN.value,
+            )
+        )
+        enr = Enrollment(
+            competition_id=comp.id, team_id=team.id, status=EnrollmentStatus.APPROVED.value
+        )
+        session.add(enr)
+        await session.flush()
+        sub = Submission(enrollment_id=enr.id, status=SubmissionStatus.DRAFT.value)
+        session.add(sub)
+        await session.flush()
+        blob = await _make_blob(session, _paper_text(), "submit-auto")
+        version = SubmissionVersion(submission_id=sub.id, version_no=1, blob_id=blob.id)
+        session.add(version)
+        await session.flush()
+        sub.current_version_id = version.id
+        await session.commit()
+        comp_id, sub_id, version_id = comp.id, sub.id, version.id
+
+    submitted = await client.post(f"/api/submissions/{sub_id}/submit", headers=captain_headers)
+    assert submitted.status_code == 200, submitted.text
+
+    listing = await client.get(
+        f"/api/competitions/{comp_id}/ai/assessments", headers=admin_headers
+    )
+    assert listing.status_code == 200, listing.text
+    rows = [r for r in listing.json() if r["version_id"] == version_id]
+    assert len(rows) == 1
+    assert rows[0]["status"] == "SUCCEEDED"
+    assert rows[0]["suggested_score"] is not None
+    assert rows[0]["evaluation_level"] == "L2"
+    assert rows[0]["authority"] == "ADVISORY"

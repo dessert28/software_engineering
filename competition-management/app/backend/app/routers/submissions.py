@@ -39,6 +39,7 @@ from app.models import (
     User,
 )
 from app.schemas import SchoolReviewDecision, SchoolReviewQueueItem, SubmissionOut, VersionOut
+from app.services import ai as ai_service
 from app.services import audit
 from app.services.document_parse import parse_blob
 from app.services.job_handlers import OCR_EXTRACT
@@ -771,6 +772,9 @@ async def submit(
         after={"version_id": sub.current_version_id},
     )
     await session.flush()
+    # 任意作品正式提交即自动完成 AI 预评级（L2 深评或 L1 规则兜底），保证每篇提交都有参考分
+    await ai_service.assess_version(session, sub.current_version_id, comp, user)
+    await session.flush()
     return SubmissionOut.model_validate(await _load_submission(session, submission_id))
 
 
@@ -847,6 +851,9 @@ async def admin_override_submit(
         title=f"作品已由管理员特批提交：{comp.title}",
         body=f"队伍作品已由管理员特批提交。授权原因：{payload.reason}",
     )
+    await session.flush()
+    # 特批提交同样自动完成 AI 预评级，保证每篇提交都有参考分
+    await ai_service.assess_version(session, sub.current_version_id, comp, admin)
     await session.flush()
     return SubmissionOut.model_validate(await _load_submission(session, submission_id))
 
