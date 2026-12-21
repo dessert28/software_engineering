@@ -1,17 +1,15 @@
-import { useState, type ReactNode } from 'react'
-import { InboxOutlined } from '@ant-design/icons'
+import { useEffect, useMemo, useState } from 'react'
+import { InboxOutlined, ThunderboltOutlined } from '@ant-design/icons'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Alert,
   App,
   Button,
   Card,
-  Col,
-  Descriptions,
+  Drawer,
   Empty,
   Input,
   Modal,
-  Row,
   Select,
   Space,
   Spin,
@@ -26,54 +24,27 @@ import type { ColumnsType } from 'antd/es/table'
 
 import {
   api,
-  type AIEvidence,
-  type AIIndicatorScore,
-  type AIQuickAssessResult,
-  type AIReviewOut,
   type AIRiskFlagsOut,
-  type AssessSummary,
-  type EscalationOut,
+  type PaperLibraryBatchResult,
+  type PaperLibraryPaper,
   type ReviewTask,
-  type RiskFlag,
 } from '../api/client'
 import { useAuth } from '../components/AuthContext'
+import {
+  PaperDetailContent,
+  formatTime,
+  gradeColor,
+  parseStatusTag,
+} from '../components/PaperAssessmentDetail'
 import {
   AI_REVIEW_STATUS_LABEL,
   AI_RISK_STATUS_LABEL,
   EVALUATION_LEVEL_LABEL,
-  ESCALATION_RULE_CODE_LABEL,
-  ESCALATION_STATUS_LABEL,
   RISK_FLAG_CODE_LABEL,
   TASK_LABEL,
 } from '../lib/labels'
 
-function formatTime(v: string | null): string {
-  return v ? new Date(v).toLocaleString('zh-CN') : '—'
-}
-
-function reviewStatusColor(status: AIReviewOut['status']): string {
-  switch (status) {
-    case 'SUCCEEDED':
-      return 'success'
-    case 'FAILED':
-      return 'error'
-    case 'PENDING':
-      return 'processing'
-    default:
-      return 'default'
-  }
-}
-
-function escalationStatusColor(status: EscalationOut['status']): string {
-  switch (status) {
-    case 'RESOLVED':
-      return 'success'
-    case 'OPEN':
-      return 'processing'
-    default:
-      return 'default'
-  }
-}
+const { Dragger } = Upload
 
 function aiProviderLabel(provider: string): string {
   switch (provider) {
@@ -88,39 +59,6 @@ function aiProviderLabel(provider: string): string {
   }
 }
 
-function gradeColor(grade: string | null | undefined): string {
-  switch (grade) {
-    case '优秀':
-      return 'gold'
-    case '良好':
-      return 'green'
-    case '中等':
-      return 'cyan'
-    case '及格':
-      return 'orange'
-    case '不及格':
-      return 'red'
-    default:
-      return 'default'
-  }
-}
-
-const { Dragger } = Upload
-
-/** 风险标记以 Tag 展示，detail 放 Tooltip，避免列过宽。 */
-function riskFlagTags(flags: RiskFlag[]): ReactNode {
-  if (!flags.length) return '—'
-  return (
-    <Space size={[0, 4]} wrap>
-      {flags.map((f, i) => (
-        <Tooltip title={f.detail} key={`${f.code}-${i}`}>
-          <Tag color="orange">{RISK_FLAG_CODE_LABEL[f.code] ?? f.code}</Tag>
-        </Tooltip>
-      ))}
-    </Space>
-  )
-}
-
 export default function AIPreAssessmentPage() {
   const { hasRole } = useAuth()
   const isAdmin = hasRole('ADMIN')
@@ -129,30 +67,35 @@ export default function AIPreAssessmentPage() {
   const { message } = App.useApp()
   const qc = useQueryClient()
 
-  const [cid, setCid] = useState<string>()
-  const [assessSummary, setAssessSummary] = useState<AssessSummary | null>(null)
-  const [escalationResult, setEscalationResult] = useState<string | null>(null)
-  const [handling, setHandling] = useState<EscalationOut | null>(null)
-  const [handlingStatus, setHandlingStatus] = useState<'RESOLVED' | 'DISMISSED'>('RESOLVED')
-  const [handlingNote, setHandlingNote] = useState('')
+  // 管理端：评级赛事来自论文库（2027 年起 5 类），不再使用赛事中心的推荐赛事
+  const [eventId, setEventId] = useState<string>()
+  const [uploadTitle, setUploadTitle] = useState('')
+  const [batchResult, setBatchResult] = useState<PaperLibraryBatchResult | null>(null)
+  const [detailPaperId, setDetailPaperId] = useState<string | null>(null)
+
+  // 专家端：我的评审任务与 AI 风险提示（只读风险标记，不含分数）
   const [riskTaskId, setRiskTaskId] = useState<string | null>(null)
 
-  const comps = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
   const aiStatus = useQuery({
     queryKey: ['ai-status'],
     queryFn: api.aiStatus,
     enabled: isAdmin,
     staleTime: 30_000,
   })
-  const reviews = useQuery({
-    queryKey: ['ai-assessments', cid],
-    queryFn: () => api.aiAssessments(cid!),
-    enabled: isAdmin && !!cid,
+  const events = useQuery({
+    queryKey: ['paper-library-events'],
+    queryFn: api.paperLibraryEvents,
+    enabled: isAdmin,
   })
-  const escalations = useQuery({
-    queryKey: ['ai-escalations', cid],
-    queryFn: () => api.aiEscalations(cid!),
-    enabled: isAdmin && !!cid,
+  const papers = useQuery({
+    queryKey: ['paper-library-papers', eventId],
+    queryFn: () => api.paperLibraryPapers(eventId!),
+    enabled: isAdmin && !!eventId,
+  })
+  const detail = useQuery({
+    queryKey: ['paper-library-paper', detailPaperId],
+    queryFn: () => api.paperLibraryPaperDetail(detailPaperId!),
+    enabled: isAdmin && !!detailPaperId,
   })
   const myTasks = useQuery({
     queryKey: ['my-review-tasks'],
@@ -165,187 +108,187 @@ export default function AIPreAssessmentPage() {
     enabled: isJudge && !!riskTaskId,
   })
 
+  useEffect(() => {
+    if (eventId || !events.data?.length) return
+    const preferred = events.data.find((e) => e.paper_count > 0) ?? events.data[0]
+    setEventId(preferred.id)
+  }, [eventId, events.data])
+
+  const selectedEvent = events.data?.find((e) => e.id === eventId)
+
+  const eventOptions = useMemo(() => {
+    const groups = new Map<number, { label: string; value: string }[]>()
+    for (const event of events.data ?? []) {
+      if (!groups.has(event.year)) groups.set(event.year, [])
+      groups.get(event.year)!.push({ label: event.title, value: event.id })
+    }
+    return Array.from(groups.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([year, options]) => ({ label: `${year} 年`, options }))
+  }, [events.data])
+
+  const invalidateLibrary = () => {
+    void qc.invalidateQueries({ queryKey: ['paper-library-events'] })
+    void qc.invalidateQueries({ queryKey: ['paper-library-papers', eventId] })
+    void qc.invalidateQueries({ queryKey: ['paper-library-paper'] })
+  }
+
+  const upload = useMutation({
+    mutationFn: ({ file, title }: { file: File; title: string }) =>
+      api.paperLibraryUpload(eventId!, file, title),
+    onSuccess: (paper) => {
+      message.success(`已上传到当前评级赛事：${paper.title}`)
+      setUploadTitle('')
+      setBatchResult(null)
+      invalidateLibrary()
+    },
+    onError: (e: Error) => message.error(e.message),
+  })
+
   const assess = useMutation({
-    mutationFn: () => api.aiAssess(cid!),
-    onSuccess: (summary) => {
-      setAssessSummary(summary)
-      void qc.invalidateQueries({ queryKey: ['ai-assessments'] })
-      message.success(`预评级完成：共 ${summary.total} 项，成功 ${summary.succeeded} 项`)
+    mutationFn: () => api.paperLibraryAssess(eventId!),
+    onSuccess: (result) => {
+      setBatchResult(result)
+      message.success(
+        `预评级完成：共 ${result.total} 篇，成功 ${result.newly_assessed} 篇，复用 ${result.reused} 篇，失败 ${result.failed} 篇`,
+      )
+      invalidateLibrary()
     },
     onError: (e: Error) => message.error(e.message),
   })
 
-  const quickAssess = useMutation({
-    mutationFn: (file: File) => api.aiQuickAssess(file),
-    onSuccess: (result) => message.success(`评级完成：${result.total_score.toFixed(1)} 分（${result.grade}）`),
-    onError: (e: Error) => message.error(e.message),
-  })
-
-  const evaluate = useMutation({
-    mutationFn: () => api.aiEvaluateEscalations(cid!),
-    onSuccess: (rows) => {
-      setEscalationResult(`本次评估触发 ${rows.length} 条复审`)
-      void qc.invalidateQueries({ queryKey: ['ai-escalations'] })
-      message.success(`复审评估完成，触发 ${rows.length} 条`)
-    },
-    onError: (e: Error) => message.error(e.message),
-  })
-
-  const updateEsc = useMutation({
-    mutationFn: () =>
-      api.updateEscalation(handling!.id, {
-        status: handlingStatus,
-        note: handlingNote.trim(),
-      }),
-    onSuccess: () => {
-      message.success('复审触发已处理')
-      setHandling(null)
-      setHandlingNote('')
-      void qc.invalidateQueries({ queryKey: ['ai-escalations'] })
-    },
-    onError: (e: Error) => message.error(e.message),
-  })
-
-  const onCompetitionChange = (value?: string) => {
-    setCid(value)
-    setAssessSummary(null)
-    setEscalationResult(null)
-  }
-
-  const openHandling = (row: EscalationOut, status: 'RESOLVED' | 'DISMISSED') => {
-    setHandling(row)
-    setHandlingStatus(status)
-    setHandlingNote('')
-  }
-
-  const reviewColumns: ColumnsType<AIReviewOut> = [
+  const resultColumns: ColumnsType<PaperLibraryPaper> = [
     {
-      title: '作品',
-      dataIndex: 'team_name',
-      width: 200,
-      render: (v: string | null, r: AIReviewOut) => (
+      title: '论文',
+      key: 'title',
+      width: 230,
+      render: (_: unknown, row) => (
         <Space direction="vertical" size={0}>
-          <Typography.Text>{v ?? '（未命名作品）'}</Typography.Text>
-          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-            版本 {r.version_id.slice(0, 8)}
+          <Typography.Text strong>{row.title}</Typography.Text>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            {row.original_name}
           </Typography.Text>
         </Space>
       ),
     },
     {
-      title: '评估级别',
-      dataIndex: 'evaluation_level',
-      width: 120,
-      render: (v: AIReviewOut['evaluation_level']) => (
-        <Tag color={v === 'L1' ? 'blue' : 'purple'}>{EVALUATION_LEVEL_LABEL[v] ?? v}</Tag>
-      ),
-    },
-    {
-      title: '状态',
-      dataIndex: 'status',
-      width: 100,
-      render: (v: AIReviewOut['status']) => (
-        <Tag color={reviewStatusColor(v)}>{AI_REVIEW_STATUS_LABEL[v] ?? v}</Tag>
-      ),
-    },
-    {
-      title: 'AI 模型',
-      dataIndex: 'model_id',
-      width: 160,
-      ellipsis: true,
-      render: (v: string) => (
-        <Tooltip title={v}>
-          <Tag color={v.startsWith('ollama:') ? 'geekblue' : 'default'}>{v}</Tag>
-        </Tooltip>
-      ),
-    },
-    {
-      title: 'AI 参考分',
-      dataIndex: 'suggested_score',
-      width: 110,
-      render: (v: number | null) => (v == null ? '—' : v.toFixed(2)),
-    },
-    {
-      title: '质量等级',
-      dataIndex: 'grade',
-      width: 90,
-      render: (v: string | null) => (v ? <Tag color={gradeColor(v)}>{v}</Tag> : '—'),
-    },
-    {
-      title: '置信度',
-      dataIndex: 'confidence',
-      width: 100,
-      render: (v: number | null) => (v == null ? '—' : `${(v * 100).toFixed(0)}%`),
-    },
-    {
-      title: '风险标记',
-      dataIndex: 'risk_flags',
-      width: 200,
-      render: (flags: RiskFlag[]) => riskFlagTags(flags),
-    },
-    {
-      title: '判定说明',
-      dataIndex: 'level_reason',
-      ellipsis: true,
-      render: (v: string | null) => v ?? '—',
-    },
-    {
-      title: '评估时间',
-      dataIndex: 'assessed_at',
-      width: 170,
-      render: (v: string | null) => formatTime(v),
-    },
-  ]
-
-  const escalationColumns: ColumnsType<EscalationOut> = [
-    {
-      title: '规则码',
-      dataIndex: 'rule_code',
-      width: 120,
-      render: (v: string) => ESCALATION_RULE_CODE_LABEL[v] ?? v,
-    },
-    { title: '作品', dataIndex: 'submission_id', width: 150, ellipsis: true },
-    {
-      title: '观测依据',
-      dataIndex: 'observed',
-      width: 240,
-      render: (v: Record<string, unknown>) => {
-        const text = JSON.stringify(v)
+      title: '解析状态',
+      dataIndex: 'parse_status',
+      width: 150,
+      render: (v: string, row) => {
+        const tag = parseStatusTag(v)
         return (
-          <Tooltip title={text}>
-            <Typography.Text ellipsis style={{ display: 'block', maxWidth: 220, fontSize: 12 }}>
-              {text}
-            </Typography.Text>
+          <Tooltip title={row.parse_reason ?? undefined}>
+            <Space direction="vertical" size={0}>
+              <Tag color={tag.color}>{tag.label}</Tag>
+              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                正文 {row.parsed_chars} 字
+              </Typography.Text>
+            </Space>
           </Tooltip>
         )
       },
     },
-    { title: '建议动作', dataIndex: 'action', width: 120 },
     {
-      title: '状态',
-      dataIndex: 'status',
+      title: '评级状态',
+      key: 'status',
+      width: 150,
+      render: (_: unknown, row) => {
+        const a = row.latest_assessment
+        if (!a) return <Tag>未评级</Tag>
+        return (
+          <Space size={4} wrap>
+            <Tag color={a.status === 'SUCCEEDED' ? 'success' : 'error'}>
+              {AI_REVIEW_STATUS_LABEL[a.status] ?? a.status}
+            </Tag>
+            <Tag color={a.evaluation_level === 'L2' ? 'purple' : 'blue'}>
+              {EVALUATION_LEVEL_LABEL[a.evaluation_level] ?? a.evaluation_level}
+            </Tag>
+          </Space>
+        )
+      },
+    },
+    {
+      title: 'AI 模型',
+      key: 'model',
+      width: 160,
+      render: (_: unknown, row) => {
+        const a = row.latest_assessment
+        return a ? (
+          <Typography.Text code style={{ fontSize: 11 }}>
+            {a.model_id}
+          </Typography.Text>
+        ) : (
+          '—'
+        )
+      },
+    },
+    {
+      title: 'AI 参考分',
+      key: 'score',
       width: 100,
-      render: (v: EscalationOut['status']) => (
-        <Tag color={escalationStatusColor(v)}>{ESCALATION_STATUS_LABEL[v] ?? v}</Tag>
-      ),
+      render: (_: unknown, row) => {
+        const a = row.latest_assessment
+        return a?.total_score == null ? (
+          '—'
+        ) : (
+          <Typography.Text strong>{a.total_score.toFixed(2)}</Typography.Text>
+        )
+      },
+    },
+    {
+      title: '质量等级',
+      key: 'grade',
+      width: 90,
+      render: (_: unknown, row) => {
+        const g = row.latest_assessment?.grade
+        return g ? <Tag color={gradeColor(g)}>{g}</Tag> : '—'
+      },
+    },
+    {
+      title: '置信度',
+      key: 'confidence',
+      width: 90,
+      render: (_: unknown, row) => {
+        const c = row.latest_assessment?.confidence
+        return c == null ? '—' : `${(c * 100).toFixed(0)}%`
+      },
+    },
+    {
+      title: '一级指标（4 项）',
+      key: 'groups',
+      width: 210,
+      render: (_: unknown, row) => {
+        const groups = row.latest_assessment?.groups ?? []
+        if (!groups.length) return '—'
+        return (
+          <Space direction="vertical" size={1}>
+            {groups.map((g) => (
+              <Typography.Text key={g.key} style={{ fontSize: 12 }}>
+                {g.label}：{g.score.toFixed(1)}
+              </Typography.Text>
+            ))}
+          </Space>
+        )
+      },
+    },
+    {
+      title: '判定说明',
+      key: 'reason',
+      width: 220,
+      ellipsis: true,
+      render: (_: unknown, row) => row.latest_assessment?.level_reason ?? '—',
     },
     {
       title: '操作',
       key: 'actions',
-      width: 150,
-      render: (_: unknown, r: EscalationOut) =>
-        r.status === 'OPEN' ? (
-          <Space size={0}>
-            <Button type="link" size="small" onClick={() => openHandling(r, 'RESOLVED')}>
-              标记已解决
-            </Button>
-            <Button type="link" size="small" danger onClick={() => openHandling(r, 'DISMISSED')}>
-              忽略
-            </Button>
-          </Space>
-        ) : (
-          '—'
-        ),
+      width: 110,
+      fixed: 'right',
+      render: (_: unknown, row) => (
+        <Button type="link" size="small" onClick={() => setDetailPaperId(row.id)}>
+          查看结果
+        </Button>
+      ),
     },
   ]
 
@@ -399,20 +342,20 @@ export default function AIPreAssessmentPage() {
           AI 预评级
         </Typography.Title>
         <Typography.Text type="secondary">
-          评级标准（4 个一级 / 11 个二级指标）：逻辑严密性 22% · 方法合理性 24% · 模型创新性 22% · 结果有效性 32%；
-          作品正式提交后自动预评级，也可直接在下方上传论文即时评级。
+          评级赛事来自论文库（自 2027 年起每年 5 类：浙江树人学院校预赛6月 / 校决赛6月 / 数模国赛9月 / 数模国赛决赛10月 / 数模美赛1月）；
+          赛事中心的推荐赛事仅负责报名，不参与评级。评级标准：逻辑严密性 22% · 方法合理性 24% · 模型创新性 22% · 结果有效性 32%（11 个二级指标）。
         </Typography.Text>
       </div>
 
       <Alert
         type="warning"
         showIcon
-        message="AI 预评级仅作分流参考"
+        message="AI 预评级仅作参考（ADVISORY，永不进入最终成绩）"
         description={
           <span>
-            全部已提交作品都会给出参考分（模型深评为 L2，正文缺失或模型失败时按 L1 规则兜底给分）；所有 AI
-            结论的 authority=ADVISORY，分数仅供参考、<strong>永不进入最终成绩</strong>
-            ；复审触发由确定性规则产生，而非 AI 直接判定。评审专家端仅展示风险提示、不展示 AI 分数以避免锚定。
+            同一评级赛事下的全部论文一起评级，每篇论文都会给出参考分（模型深评为 L2；正文不可提取或模型失败时按 L1
+            规则兜底给分并注明非模型结论）。所有 AI 结论的 authority=ADVISORY，分数仅供参考、<strong>永不进入最终成绩</strong>。
+            评审专家端仅展示风险提示、不展示 AI 分数以避免锚定。
           </span>
         }
       />
@@ -436,7 +379,7 @@ export default function AIPreAssessmentPage() {
               description={
                 aiStatus.data.detail ??
                 (aiStatus.data.provider === 'heuristic'
-                  ? '未接入大模型：L2 使用离线启发式打分，确定性可复现。'
+                  ? '未接入大模型：使用离线启发式打分，确定性可复现。'
                   : undefined)
               }
             />
@@ -444,115 +387,143 @@ export default function AIPreAssessmentPage() {
 
           <Card
             size="small"
-            title="上传论文快速评级"
+            title="选择评级赛事"
             extra={
               <Typography.Text type="secondary">
-                按 4 个一级指标 / 11 个二级指标标准 · 即传即评，不占用正式提交
+                推荐赛事（赛事中心）只负责报名；此处仅列出参与评级的论文库赛事
               </Typography.Text>
             }
+            loading={events.isLoading}
           >
-            <Dragger
-              accept=".md,.markdown,.txt,.pdf,.docx,.doc"
-              multiple={false}
-              showUploadList={false}
-              disabled={quickAssess.isPending}
-              beforeUpload={(file) => {
-                quickAssess.mutate(file)
-                return false
-              }}
-            >
-              <p className="ant-upload-drag-icon">
-                <InboxOutlined />
-              </p>
-              <p className="ant-upload-text">点击或拖拽论文文件到此窗口，立即按评级标准给出评分</p>
-              <p className="ant-upload-hint">
-                支持 PDF / DOCX / MD / TXT；输出综合总分、质量等级、4 个一级指标与 11 个二级指标得分及原文证据，
-                并给出 AI 辅助痕迹与逻辑断层检测
-              </p>
-            </Dragger>
-            {quickAssess.isPending && (
-              <div style={{ textAlign: 'center', padding: 20 }}>
-                <Spin tip="正在按评级标准分析论文，请稍候…" />
-              </div>
-            )}
-            {quickAssess.isError && (
-              <Alert
-                style={{ marginTop: 12 }}
-                type="error"
-                showIcon
-                message={(quickAssess.error as Error).message}
+            <Space wrap size={12} style={{ width: '100%' }}>
+              <Select
+                style={{ width: '100%', maxWidth: 520 }}
+                showSearch
+                optionFilterProp="label"
+                placeholder="选择评级赛事（2027 年起 5 类赛事）"
+                value={eventId}
+                onChange={(value) => {
+                  setEventId(value)
+                  setBatchResult(null)
+                }}
+                options={eventOptions}
               />
-            )}
-            {quickAssess.data && <QuickAssessResultView data={quickAssess.data} />}
+              {selectedEvent && (
+                <Space wrap size={8}>
+                  <Tag color="blue">{selectedEvent.paper_count} 篇论文</Tag>
+                  <Tag color="success">{selectedEvent.assessed_count} 篇已评级</Tag>
+                  <Typography.Text type="secondary">
+                    {selectedEvent.year} 年 · {selectedEvent.month} 月
+                  </Typography.Text>
+                </Space>
+              )}
+            </Space>
           </Card>
 
-          <Select
-            style={{ width: '100%', maxWidth: 460 }}
-            placeholder="选择赛事"
-            value={cid}
-            onChange={onCompetitionChange}
-            options={(comps.data ?? []).map((c) => ({ value: c.id, label: c.title }))}
-          />
-
-          <Space wrap>
-            <Button
-              type="primary"
-              loading={assess.isPending}
-              disabled={!cid}
-              onClick={() => {
-                setAssessSummary(null)
-                assess.mutate()
-              }}
+          {selectedEvent && (
+            <Card
+              size="small"
+              title={<span>{selectedEvent.title} · 论文上传与评级</span>}
+              extra={
+                <Button
+                  type="primary"
+                  icon={<ThunderboltOutlined />}
+                  loading={assess.isPending}
+                  disabled={!papers.data?.length}
+                  onClick={() => assess.mutate()}
+                >
+                  发起 AI 预评级（本赛事全部论文）
+                </Button>
+              }
             >
-              发起 AI 预评级
-            </Button>
-            <Button
-              loading={evaluate.isPending}
-              disabled={!cid}
-              onClick={() => {
-                setEscalationResult(null)
-                evaluate.mutate()
-              }}
-            >
-              评估复审触发
-            </Button>
-          </Space>
+              <Space direction="vertical" size={12} style={{ width: '100%' }}>
+                <Space wrap style={{ width: '100%' }}>
+                  <Input
+                    style={{ width: 280 }}
+                    value={uploadTitle}
+                    onChange={(e) => setUploadTitle(e.target.value)}
+                    placeholder="论文标题（可选，默认使用文件名）"
+                    disabled={upload.isPending}
+                  />
+                  <Typography.Text type="secondary">
+                    先上传论文到当前评级赛事，再点右上角「发起 AI 预评级」对同一赛事全部论文一起评级
+                  </Typography.Text>
+                </Space>
+                <Dragger
+                  accept=".md,.markdown,.txt,.pdf,.docx,.doc"
+                  multiple
+                  showUploadList={false}
+                  disabled={upload.isPending}
+                  beforeUpload={(file) => {
+                    upload.mutate({ file, title: uploadTitle })
+                    return false
+                  }}
+                >
+                  <p className="ant-upload-drag-icon">
+                    <InboxOutlined />
+                  </p>
+                  <p className="ant-upload-text">
+                    点击或拖拽论文文件上传到「{selectedEvent.title}」
+                  </p>
+                  <p className="ant-upload-hint">
+                    支持 PDF / DOCX / DOC / MD / TXT，可一次拖入多篇；同一赛事重复文件自动拦截，不同赛事可分别收录
+                  </p>
+                </Dragger>
 
-          {assessSummary && (
-            <Card size="small" title="本次预评级摘要">
-              <Space wrap size="large">
-                <Statistic title="总数" value={assessSummary.total} />
-                <Statistic title="成功" value={assessSummary.succeeded} />
-                <Statistic title="跳过" value={assessSummary.skipped} />
-                <Statistic title="失败" value={assessSummary.failed} />
+                {assess.isPending && (
+                  <Alert
+                    type="info"
+                    showIcon
+                    message="正在对当前赛事全部论文逐篇评级，请稍候…"
+                    description="同一赛事所有论文一起评级；模型冷启动或论文较多时可能需要几十秒到数分钟。"
+                  />
+                )}
+
+                {batchResult && (
+                  <>
+                    <Card size="small" title="本次预评级摘要">
+                      <Space wrap size="large">
+                        <Statistic title="论文总数" value={batchResult.total} />
+                        <Statistic title="成功" value={batchResult.newly_assessed} />
+                        <Statistic title="复用" value={batchResult.reused} />
+                        <Statistic title="失败" value={batchResult.failed} />
+                      </Space>
+                    </Card>
+                    <Alert
+                      type={batchResult.failed > 0 ? 'warning' : 'success'}
+                      showIcon
+                      message={`${batchResult.event_title} 批量评级完成`}
+                      description="每篇论文的结果见下表，点击「查看结果」可查看 4 个一级指标、11 个二级指标得分、原文证据与辅助检测。"
+                    />
+                  </>
+                )}
+
+                <Table
+                  rowKey="id"
+                  size="small"
+                  loading={papers.isLoading || assess.isPending}
+                  columns={resultColumns}
+                  dataSource={papers.data ?? []}
+                  scroll={{ x: 1450 }}
+                  pagination={{ pageSize: 10, showSizeChanger: false }}
+                  locale={{
+                    emptyText: (
+                      <Empty
+                        description={
+                          <Space direction="vertical" size={4}>
+                            <Typography.Text>该评级赛事暂无已收集的论文</Typography.Text>
+                            <Typography.Text type="secondary">
+                              请先在上方上传论文，再点击「发起 AI 预评级（本赛事全部论文）」
+                            </Typography.Text>
+                          </Space>
+                        }
+                      />
+                    ),
+                  }}
+                />
               </Space>
             </Card>
           )}
-          {escalationResult && <Alert type="info" showIcon message={escalationResult} />}
-
-          <Card title="预评级结果" size="small">
-            <Table
-              rowKey="id"
-              size="small"
-              loading={reviews.isLoading}
-              columns={reviewColumns}
-              dataSource={reviews.data ?? []}
-              pagination={{ pageSize: 10, showSizeChanger: false }}
-              locale={{ emptyText: <Empty description={cid ? '暂无预评级结果' : '请先选择赛事'} /> }}
-            />
-          </Card>
-
-          <Card title="复审触发队列" size="small">
-            <Table
-              rowKey="id"
-              size="small"
-              loading={escalations.isLoading}
-              columns={escalationColumns}
-              dataSource={escalations.data ?? []}
-              pagination={{ pageSize: 10, showSizeChanger: false }}
-              locale={{ emptyText: <Empty description={cid ? '暂无复审触发' : '请先选择赛事'} /> }}
-            />
-          </Card>
         </>
       )}
 
@@ -578,30 +549,23 @@ export default function AIPreAssessmentPage() {
         </Card>
       )}
 
-      {/* 复审触发处理弹窗：处理说明至少 2 个字 */}
-      <Modal
-        title={handlingStatus === 'RESOLVED' ? '标记复审触发已解决' : '忽略复审触发'}
-        open={!!handling}
-        onCancel={() => setHandling(null)}
-        onOk={() => updateEsc.mutate()}
-        confirmLoading={updateEsc.isPending}
-        okText="确认提交"
-        cancelText="取消"
-        okButtonProps={{ disabled: handlingNote.trim().length < 2 }}
+      {/* 论文评级结果详情抽屉：11 项二级指标证据 + 辅助检测（仅管理员端） */}
+      <Drawer
+        title={detail.data ? `论文评级结果 · ${detail.data.title}` : '论文评级结果'}
+        open={!!detailPaperId}
+        onClose={() => setDetailPaperId(null)}
+        width={840}
       >
-        <Space direction="vertical" size={12} style={{ width: '100%' }}>
-          <Typography.Paragraph type="secondary" style={{ marginBottom: 0 }}>
-            规则：{handling ? (ESCALATION_RULE_CODE_LABEL[handling.rule_code] ?? handling.rule_code) : ''}
-            {' · '}作品：{handling?.submission_id}
-          </Typography.Paragraph>
-          <Input.TextArea
-            rows={3}
-            value={handlingNote}
-            onChange={(e) => setHandlingNote(e.target.value)}
-            placeholder="请输入处理说明（至少 2 个字）"
-          />
-        </Space>
-      </Modal>
+        {detail.isLoading && (
+          <div style={{ textAlign: 'center', padding: 32 }}>
+            <Spin tip="正在加载评级结果…" />
+          </div>
+        )}
+        {detail.isError && (
+          <Alert type="error" showIcon message={(detail.error as Error).message} />
+        )}
+        {detail.data && <PaperDetailContent paper={detail.data} />}
+      </Drawer>
 
       {/* 评审专家视角：仅风险提示，绝不含分数/置信度 */}
       <Modal
@@ -616,9 +580,7 @@ export default function AIPreAssessmentPage() {
             <Spin tip="正在获取风险提示…" />
           </div>
         )}
-        {!risk.isLoading && risk.data && (
-          <RiskDetails data={risk.data} />
-        )}
+        {!risk.isLoading && risk.data && <RiskDetails data={risk.data} />}
       </Modal>
     </Space>
   )
@@ -629,12 +591,12 @@ function RiskDetails({ data }: { data: AIRiskFlagsOut }) {
   return (
     <Space direction="vertical" size={12} style={{ width: '100%' }}>
       <Alert type="info" showIcon message={data.notice} />
-      <Descriptions size="small" column={1} bordered>
-        <Descriptions.Item label="任务 ID">{data.task_id}</Descriptions.Item>
-        <Descriptions.Item label="任务状态">
-          {AI_RISK_STATUS_LABEL[data.status] ?? data.status}
-        </Descriptions.Item>
-      </Descriptions>
+      <Space direction="vertical" size={4}>
+        <Typography.Text>任务 ID：{data.task_id}</Typography.Text>
+        <Typography.Text>
+          任务状态：{AI_RISK_STATUS_LABEL[data.status] ?? data.status}
+        </Typography.Text>
+      </Space>
       <Typography.Text strong>风险标记清单</Typography.Text>
       {data.risk_flags.length === 0 ? (
         <Empty description="无风险标记" image={Empty.PRESENTED_IMAGE_SIMPLE} />
@@ -658,91 +620,6 @@ function RiskDetails({ data }: { data: AIRiskFlagsOut }) {
       <Typography.Text type="secondary">
         以上仅为风险提示，不展示 AI 分数或置信度，以避免对人工评审产生锚定效应。
       </Typography.Text>
-    </Space>
-  )
-}
-
-/** 上传论文即时评级结果：总分/等级 + 4 个一级指标 + 11 个二级指标证据 + 两项辅助检测。 */
-function QuickAssessResultView({ data }: { data: AIQuickAssessResult }) {
-  const indicatorColumns: ColumnsType<AIIndicatorScore> = [
-    { title: '一级指标', dataIndex: 'group_label', width: 110 },
-    { title: '二级指标', dataIndex: 'label', width: 140 },
-    {
-      title: '权重',
-      dataIndex: 'weight',
-      width: 70,
-      render: (v: number) => `${v}%`,
-    },
-    {
-      title: '得分',
-      dataIndex: 'score',
-      width: 80,
-      render: (v: number) => (
-        <Typography.Text strong style={{ color: v >= 80 ? '#389e0d' : v < 60 ? '#cf1322' : undefined }}>
-          {v.toFixed(1)}
-        </Typography.Text>
-      ),
-    },
-    {
-      title: '证据（原文片段）',
-      dataIndex: 'evidence',
-      render: (items: AIEvidence[]) =>
-        items.length ? (
-          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            「{items[0].quote.length > 80 ? `${items[0].quote.slice(0, 80)}…` : items[0].quote}」
-          </Typography.Text>
-        ) : (
-          '—'
-        ),
-    },
-  ]
-
-  const trace = data.ai_trace as Record<string, string | number>
-  const fault = data.logic_fault as Record<string, string | number>
-
-  return (
-    <Space direction="vertical" size={12} style={{ width: '100%', marginTop: 12 }}>
-      <Space wrap size={8}>
-        <Typography.Text strong>{data.filename}</Typography.Text>
-        <Tag>{data.model_id}</Tag>
-        <Tag color={data.evaluation_level === 'L2' ? 'purple' : 'blue'}>
-          {EVALUATION_LEVEL_LABEL[data.evaluation_level] ?? data.evaluation_level}
-        </Tag>
-        <Tag color={gradeColor(data.grade)}>{data.grade}</Tag>
-        {riskFlagTags(data.risk_flags)}
-      </Space>
-      <Space wrap size="large" align="end">
-        <Statistic title="综合总分" value={data.total_score} precision={1} suffix="分" />
-        <Statistic title="置信度" value={data.confidence * 100} precision={0} suffix="%" />
-        <Typography.Text type="secondary">
-          AI 辅助痕迹：{String(trace['AI辅助程度等级'] ?? '—')}（指数{' '}
-          {String(trace['AI辅助痕迹指数A'] ?? '—')}） · 逻辑断层：
-          {String(fault['逻辑断层等级'] ?? '—')}（指数 {String(fault['逻辑断层指数D'] ?? '—')}）
-        </Typography.Text>
-      </Space>
-      <Row gutter={[12, 12]}>
-        {data.groups.map((g) => (
-          <Col span={6} key={g.key}>
-            <Card size="small">
-              <Statistic
-                title={`${g.label} · 占比 ${g.weight}%`}
-                value={g.score}
-                precision={1}
-                suffix="分"
-              />
-            </Card>
-          </Col>
-        ))}
-      </Row>
-      <Table
-        rowKey="key"
-        size="small"
-        pagination={false}
-        columns={indicatorColumns}
-        dataSource={data.indicators}
-      />
-      {data.level_reason && <Alert type="info" showIcon message={data.level_reason} />}
-      {data.error_message && <Alert type="warning" showIcon message={data.error_message} />}
     </Space>
   )
 }
