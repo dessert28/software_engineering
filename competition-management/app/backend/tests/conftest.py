@@ -26,6 +26,9 @@ os.environ["STORAGE_LOCAL_ROOT"] = str(Path(_TMP) / "uploads")
 os.environ["SECRET_KEY"] = "test-secret-key-for-pytest-only"
 os.environ["SEED_ON_STARTUP"] = "true"
 os.environ["MAX_UPLOAD_BYTES"] = "1048576"
+# AI 预评级测试固定走离线启发式：即使本机 .env 配了真实模型（如 Ollama），测试也不依赖外部服务
+os.environ["AI_PROVIDER"] = "heuristic"
+os.environ["AI_MODEL_ID"] = ""
 
 from app.core.security import create_access_token, hash_password  # noqa: E402
 from app.db.session import Base, SessionLocal, engine  # noqa: E402

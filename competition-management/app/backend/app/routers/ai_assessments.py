@@ -57,6 +57,8 @@ class AIReviewOut(BaseModel):
     # 作品标识：管理端展示「哪个队的哪份作品」，避免只看到裸版本 ID
     submission_id: str | None = None
     team_name: str | None = None
+    # 产出该条预评级的模型标识（如 heuristic-local-v1 / ollama:qwen3:8b）
+    model_id: str
     suggested_score: float | None = None
     confidence: float | None = None
     evaluation_level: str
@@ -76,6 +78,17 @@ class AssessSummary(BaseModel):
     skipped: int
     failed: int
     records: list[AIReviewOut] = Field(default_factory=list)
+
+
+class AIStatusOut(BaseModel):
+    """当前 AI 引擎状态：管理端据此展示「这次预评级用的是哪个模型」。"""
+
+    provider: str
+    model_id: str
+    prompt_version: str
+    reachable: bool
+    available_models: list[str] = Field(default_factory=list)
+    detail: str | None = None
 
 
 class ReviewRiskFlagsOut(BaseModel):
@@ -131,6 +144,7 @@ def _review_out(record: AIReviewRecord) -> AIReviewOut:
     return AIReviewOut(
         id=record.id,
         version_id=record.version_id,
+        model_id=record.model_id,
         suggested_score=record.suggested_score,        confidence=record.confidence,
         evaluation_level=record.evaluation_level,
         status=record.status,
@@ -186,6 +200,18 @@ async def _competition_of_submission(
     if comp is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "赛事不存在")
     return comp
+
+
+# ───────────────────── 0. AI 引擎状态（当前模型）─────────────────────
+@router.get(
+    "/ai/status",
+    response_model=AIStatusOut,
+    summary="AI 预评级引擎状态（管理员）",
+)
+async def ai_status(
+    _admin: User = Depends(_admin),
+) -> AIStatusOut:
+    return AIStatusOut(**await ai.provider_status())
 
 
 # ───────────────────── 1. 批量预评级 ─────────────────────

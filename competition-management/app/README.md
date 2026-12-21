@@ -245,11 +245,27 @@ AI 预评级已接入，但**只做路由器，不做评委**。预评级结果�
 
 实现路径（`app/services/ai.py` + `app/routers/ai_assessments.py`）：
 
-- **两级评估**：L1 用纯规则提取章节齐备度、图表数、公式数、页数等轻量特征并标注风险；L2 只在命中风险标记的候选上跑结构化深评，默认 provider 为离线启发式，配 `AI_PROVIDER=openai_compatible` 可切 OpenAI 兼容端点。
+- **两级评估**：L1 用纯规则提取章节齐备度、图表数、公式数、页数等轻量特征并标注风险；L2 只在命中风险标记的候选上跑结构化深评。provider 可插拔：默认 `heuristic` 为离线启发式；`AI_PROVIDER=ollama` 走本机 Ollama 模型（默认 `qwen3:8b`，无需 API Key、断网可跑）；`AI_PROVIDER=openai_compatible` 走任意 OpenAI 兼容端点。
+- **大模型接入（Ollama）**：L2 以 `format=json` + `think=false` 调本机 `/api/chat`，提示词把维度键、权重、L1 风险码与输出契约写死；模型返回统一经过「剥离思考链/代码围栏 → Pydantic 强校验 → 维度键归一（大小写/中文标签）→ 证据落地（quote 必须逐字出现在正文，编造引用替换为真实片段）→ 风险标记合并（L1 ∪ 模型合法新增）」，任一环节不通过写 `FAILED` 降级为「无 AI 参考」。`model_id` 自动记为 `ollama:<模型名>` 并进入幂等键与留档，不同模型的评估结果各自留档、互不覆盖；管理端「AI 预评级」页顶部展示当前模型与在线状态，结果表新增「AI 模型」列，`GET /api/ai/status` 返回 provider / model_id / 已安装模型。种子演示数据固定使用启发式，避免每次启动都调用真实模型。
 - **强校验与降级**：L2 输出必须过 Pydantic（每条维度分至少一段原文证据），校验失败写 `FAILED` 转「无 AI 参考」模式，人工流程照常；PDF/DOCX 首版不解析正文，标 `OCR_REQUIRED` 交人工核实。
 - **幂等**：`(version_id, model_id, prompt_version, input_hash)` 唯一键保证同一输入只评估一次；阈值版本来自 `rule_profile.ai_thresholds`，改动即视为新输入。
 - **防锚定**：专家端 `GET /api/review-tasks/{id}/ai-risk-flags` 只返回风险标记清单，不返回 AI 分数或置信度。
 - **确定性分流**：`evaluate_escalations()` 按 `SCORE_GAP / AI_HUMAN_GAP / LOW_CONFIDENCE / RISK_CONFIRMED / AWARD_BOUNDARY` 五条规则产生 `review_escalations` 留档，阈值可版本化，判定不交给模型。
+
+#### 启用本机 Ollama 模型（可选）
+
+```powershell
+# 1) 确认本机 Ollama 已启动且已拉取模型
+ollama pull qwen3:8b
+ollama serve
+
+# 2) 在 app/backend/.env 写入（.env 已被 .gitignore 忽略，不会入库）
+AI_PROVIDER=ollama
+AI_OLLAMA_BASE_URL=http://127.0.0.1:11434
+AI_OLLAMA_MODEL=qwen3:8b
+```
+
+模型名可换成 `ollama list` 里的任意生成模型（如 `deepseek-r1:7b`）；超时、上下文长度、送模正文上限见 `.env.example` 的 `AI_OLLAMA_*` 配置。重启后端后打开「AI 预评级」页，顶部会显示当前模型与在线状态，再点「发起 AI 预评级」即由该模型给出参考分、置信度与证据。
 
 ### 3. 唯一约束进表
 
@@ -274,7 +290,7 @@ cd app\backend
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-当前 **278 个测试函数**（29 个测试文件），覆盖规则、全链路集成、匿名性对抗、契约回归、存储、AI 预评级、学校审核、申诉、通知、统计、导出、协作、账号/规则、文档解析/OCR、外部通知、分页搜索、Alembic 迁移、暂停/自动推进、公告可见性、成绩发布/申诉联动、令牌安全、队伍邀请/导师确认、导出恢复、后台任务队列、成绩汇总查询预算、结果评语权限、定时通知自动派发与角色权限矩阵：
+当前 **299 个测试函数**（30 个测试文件），覆盖规则、全链路集成、匿名性对抗、契约回归、存储、AI 预评级、学校审核、申诉、通知、统计、导出、协作、账号/规则、文档解析/OCR、外部通知、分页搜索、Alembic 迁移、暂停/自动推进、公告可见性、成绩发布/申诉联动、令牌安全、队伍邀请/导师确认、导出恢复、后台任务队列、成绩汇总查询预算、结果评语权限、定时通知自动派发与角色权限矩阵：
 
 | 文件 | 测什么 | 数量 |
 |---|---|---|
@@ -296,7 +312,8 @@ cd app\backend
 | `tests/test_results_comments.py` | 已发布结果附带匿名专家评语；草稿/非本队不可见 | 1 |
 | `tests/test_notification_auto_dispatch.py` | 到期站内/外部通知由后台循环自动派发 | 1 |
 | `tests/test_role_permissions.py` | 角色权限矩阵：学生账号跨赛事建队当队长；队员版本管理/上传提交边界；教师复审；专家不可看结果 | 6 |
-| 其余模块测试 | AI 预评级、学校审核、申诉、通知、统计、导出、协作、评审运营、演示闭环 | 116 |
+| `tests/test_ai_provider_ollama.py` | AI 接入本地模型：提示词契约、思考链/代码围栏剥离、维度归一、证据落地、风险合并、非法输出拒绝与引擎状态（MockTransport，不依赖真实模型） | 19 |
+| 其余模块测试 | AI 预评级、学校审核、申诉、通知、统计、导出、协作、评审运营、演示闭环 | 118 |
 
 ### 后台任务 worker 与 OCR 引擎
 

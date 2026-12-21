@@ -73,9 +73,12 @@ class Settings(BaseSettings):
     job_retry_base_seconds: int = 30
 
     # ── AI 预评级（评审侧）──────────────────────────────────
-    # heuristic 默认离线可跑；切 openai_compatible 需配 base_url/api_key/model_name。
+    # heuristic：离线启发式（默认，零依赖）；
+    # ollama：本机 Ollama 模型（如 qwen3:8b），无需 API Key、断网可跑；
+    # openai_compatible：OpenAI 兼容端点，需配 base_url/api_key/model_name。
     ai_provider: str = "heuristic"
-    ai_model_id: str = DEFAULT_AI_MODEL_ID
+    # 显式指定留档用的 model_id；留空时按 provider 自动推导（如 ollama:qwen3:8b）
+    ai_model_id: str = ""
     ai_prompt_version: str = DEFAULT_AI_PROMPT_VERSION
     ai_rule_version: str = DEFAULT_AI_RULE_VERSION
     ai_base_url: str = ""
@@ -84,6 +87,28 @@ class Settings(BaseSettings):
     ai_timeout_seconds: float = 30.0
     ai_max_concurrency: int = 2
     ai_daily_budget: int = 2000
+
+    # 本地 Ollama（AI_PROVIDER=ollama）
+    ai_ollama_base_url: str = "http://127.0.0.1:11434"
+    ai_ollama_model: str = "qwen3:8b"
+    # 本地 8B 模型冷启动（加载权重到显存）可能要几十秒，超时给宽一点
+    ai_ollama_timeout_seconds: float = 180.0
+    ai_ollama_num_ctx: int = 8192
+    # 送入模型的正文上限：中文约 1 字 ≈ 1 token，6000 字覆盖摘要/模型/求解主体即可，避免挤爆上下文
+    ai_ollama_max_input_chars: int = 6000
+    ai_ollama_num_predict: int = 900
+
+    @property
+    def resolved_ai_model_id(self) -> str:
+        """留档与幂等键使用的模型标识：显式 AI_MODEL_ID 优先，否则按 provider 推导。"""
+        if self.ai_model_id.strip():
+            return self.ai_model_id.strip()
+        provider = self.ai_provider.strip().lower()
+        if provider == "ollama":
+            return f"ollama:{self.ai_ollama_model}"
+        if provider == "openai_compatible" and self.ai_model_name:
+            return f"openai:{self.ai_model_name}"
+        return DEFAULT_AI_MODEL_ID
 
     @property
     def allowed_extensions(self) -> set[str]:

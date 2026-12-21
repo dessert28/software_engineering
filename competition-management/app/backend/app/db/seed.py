@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.constants import (
+    DEFAULT_AI_MODEL_ID,
     RUBRIC_ITEMS,
     CompetitionState,
     EnrollmentStatus,
@@ -621,9 +622,14 @@ async def _assess_demo_review_competition(session: AsyncSession, comp: Competiti
             )
         )
     ).scalars().all()
+    # 演示数据固定用离线启发式：种子每次启动都会幂等补跑，不能因为本地切了真实模型
+    # 就让启动过程去调 LLM（慢且结果不确定）；管理端在页面上手动发起预评级时才会用当前模型。
+    seed_provider = ai_service.HeuristicProvider(DEFAULT_AI_MODEL_ID)
     for version_id in rows:
         try:
-            await ai_service.assess_version(session, version_id, comp, actor)
+            await ai_service.assess_version(
+                session, version_id, comp, actor, provider=seed_provider
+            )
         except LookupError:
             continue
     await session.commit()

@@ -68,6 +68,19 @@ function escalationStatusColor(status: EscalationOut['status']): string {
   }
 }
 
+function aiProviderLabel(provider: string): string {
+  switch (provider) {
+    case 'ollama':
+      return '本地 Ollama 模型'
+    case 'openai_compatible':
+      return 'OpenAI 兼容端点'
+    case 'heuristic':
+      return '离线启发式规则'
+    default:
+      return provider
+  }
+}
+
 /** 风险标记以 Tag 展示，detail 放 Tooltip，避免列过宽。 */
 function riskFlagTags(flags: RiskFlag[]): ReactNode {
   if (!flags.length) return '—'
@@ -99,6 +112,12 @@ export default function AIPreAssessmentPage() {
   const [riskTaskId, setRiskTaskId] = useState<string | null>(null)
 
   const comps = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
+  const aiStatus = useQuery({
+    queryKey: ['ai-status'],
+    queryFn: api.aiStatus,
+    enabled: isAdmin,
+    staleTime: 30_000,
+  })
   const reviews = useQuery({
     queryKey: ['ai-assessments', cid],
     queryFn: () => api.aiAssessments(cid!),
@@ -195,6 +214,17 @@ export default function AIPreAssessmentPage() {
       width: 100,
       render: (v: AIReviewOut['status']) => (
         <Tag color={reviewStatusColor(v)}>{AI_REVIEW_STATUS_LABEL[v] ?? v}</Tag>
+      ),
+    },
+    {
+      title: 'AI 模型',
+      dataIndex: 'model_id',
+      width: 160,
+      ellipsis: true,
+      render: (v: string) => (
+        <Tooltip title={v}>
+          <Tag color={v.startsWith('ollama:') ? 'geekblue' : 'default'}>{v}</Tag>
+        </Tooltip>
       ),
     },
     {
@@ -331,7 +361,7 @@ export default function AIPreAssessmentPage() {
           AI 预评级
         </Typography.Title>
         <Typography.Text type="secondary">
-          AI 作为分流路由器：先用规则粗筛（L1），必要时结构化深评（L2），再由确定性规则触发人工复审。
+          AI 作为分流路由器：先用规则粗筛（L1），必要时由当前 AI 模型做结构化深评（L2），再由确定性规则触发人工复审。
         </Typography.Text>
       </div>
 
@@ -349,6 +379,29 @@ export default function AIPreAssessmentPage() {
 
       {isAdmin && (
         <>
+          {aiStatus.data && (
+            <Alert
+              type={aiStatus.data.reachable ? 'info' : 'warning'}
+              showIcon
+              message={
+                <Space wrap size={8}>
+                  <span>当前 AI 模型</span>
+                  <Tag color={aiStatus.data.reachable ? 'success' : 'error'}>
+                    {aiStatus.data.reachable ? '在线' : '不可用'}
+                  </Tag>
+                  <Typography.Text strong>{aiProviderLabel(aiStatus.data.provider)}</Typography.Text>
+                  <Typography.Text code>{aiStatus.data.model_id}</Typography.Text>
+                </Space>
+              }
+              description={
+                aiStatus.data.detail ??
+                (aiStatus.data.provider === 'heuristic'
+                  ? '未接入大模型：L2 使用离线启发式打分，确定性可复现。'
+                  : undefined)
+              }
+            />
+          )}
+
           <Select
             style={{ width: '100%', maxWidth: 460 }}
             placeholder="选择赛事"

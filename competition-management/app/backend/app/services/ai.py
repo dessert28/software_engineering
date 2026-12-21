@@ -9,7 +9,12 @@
 6. 输出强校验 —— Pydantic 校验失败写 FAILED，绝不降级成自由文本。
 
 L1 粗筛用规则提取轻量特征（章节齐备度/图表数/公式数/页数异常），覆盖全部版本；
-L2 深评只在边界带与候选上跑，默认 provider 为离线启发式，配置后可切 OpenAI 兼容端点。
+L2 深评只在边界带与候选上跑。provider 可插拔：
+- heuristic（默认）：离线启发式，保证无模型也能跑通全链路；
+- ollama：本机 Ollama 模型（默认 qwen3:8b），结构化 JSON 输出，离线可跑；
+- openai_compatible：任意 OpenAI 兼容端点，需配置 base_url/api_key/model_name。
+所有 LLM 输出都必须经过同一套后处理（去思考链 → Pydantic 强校验 → 维度归一 → 证据落地 → 风险合并），
+校验不通过即写 FAILED 降级为「无 AI 参考」。
 """
 
 from __future__ import annotations
@@ -221,6 +226,130 @@ def should_run_l2(
     return False, "L1 未发现风险信号，跳过 L2 以控制预算"
 
 
+# ───────────────────── LLM 提示词与输出后处理（各 provider 共用）─────────────────────
+
+_DIM_KEYWORDS = {"modeling": "模型", "solving": "求解", "writing": "摘要"}
+_THINK_RE = re.compile(r"<think>.*?</think>", flags=re.IGNORECASE | re.DOTALL)
+_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", flags=re.IGNORECASE | re.DOTALL)
+
+
+def _build_l2_messages(
+    *, text: str, rubric: list[dict[str, object]], flags: list[RiskFlag], max_chars: int
+) -> list[dict[str, str]]:
+    """L2 结构化深评提示词：把维度键、输出契约与 L1 风险码放进 system，正文放 user。"""
+    keys = [str(item["key"]) for item in rubric]
+    rubric_desc = "；".join(
+        f'{item["key"]}=「{item.get("label", item["key"])}」权重 {item.get("weight", 0)}'
+        for item in rubric
+    )
+    flag_codes = [flag.code.value for flag in flags]
+    allowed_flags = "、".join(flag_codes) if flag_codes else "（无，返回空数组即可）"
+    system = (
+        "你是数学建模论文的预评级路由器，不是评委。只输出一个严格 JSON 对象，不要输出解释、推理过程或 Markdown。\n"
+        '输出结构：{"dimensions":[{"code":"维度键","score":0到100的数字,'
+        '"evidence":[{"page":不小于1的页码,"quote":"原文中真实存在的连续片段"}]}],'
+        '"confidence":0到1的小数,"risk_flags":[{"code":"风险码","detail":"说明"}]}。\n'
+        f"维度键必须且只能是：{keys}（含义：{rubric_desc}）。\n"
+        "每个维度至少给出一条 evidence，quote 必须逐字摘抄正文、不得改写或编造；"
+        f"risk_flags 的 code 只能从 {allowed_flags} 中选，可为空数组。\n"
+        "不要输出最终成绩、奖项或申诉意见。"
+    )
+    user = (
+        f"【L1 规则粗筛命中的风险标记】{allowed_flags}\n\n"
+        f"【论文正文（节选）】\n{text[:max_chars]}"
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
+def _clean_llm_content(content: str) -> str:
+    """剥离推理模型的 <think> 思考段与 Markdown 代码围栏，只留 JSON 文本。"""
+    text = content.strip()
+    text = _THINK_RE.sub("", text).strip()
+    match = _FENCE_RE.search(text)
+    if match:
+        text = match.group(1).strip()
+    if not text.startswith("{"):
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end > start:
+            text = text[start : end + 1]
+    return text
+
+
+def _normalize_dimensions(result: PreAssessment, rubric: list[dict[str, object]]) -> PreAssessment:
+    """把模型返回的大小写/中文标签统一映射到评分细则维度键；缺项、多项、重复均判无效。"""
+    by_key = {str(item["key"]): str(item["key"]) for item in rubric}
+    by_label = {
+        str(item.get("label", "")).strip(): str(item["key"])
+        for item in rubric
+        if str(item.get("label", "")).strip()
+    }
+    expected = set(by_key)
+    normalized: list[DimensionScore] = []
+    seen: set[str] = set()
+    for dim in result.dimensions:
+        raw = dim.code.strip()
+        key = by_key.get(raw) or by_key.get(raw.lower()) or by_label.get(raw)
+        if key is None:
+            raise ValueError(f"LLM 返回了未定义的维度键：{raw}")
+        if key in seen:
+            raise ValueError(f"LLM 返回了重复的维度键：{key}")
+        seen.add(key)
+        normalized.append(dim.model_copy(update={"code": key}))
+    if seen != expected:
+        raise ValueError(f"LLM 返回的维度集合与评分细则不一致：缺少 {sorted(expected - seen)}")
+    return result.model_copy(update={"dimensions": normalized})
+
+
+def _ground_evidence(result: PreAssessment, text: str) -> PreAssessment:
+    """证据落地校验：quote 必须在正文中逐字出现；模型编造或改写的引用不采信，按维度另取真实片段兜底。"""
+    haystack = re.sub(r"\s+", "", text)
+    dimensions: list[DimensionScore] = []
+    for dim in result.dimensions:
+        grounded: list[Evidence] = []
+        for evidence in dim.evidence:
+            quote = re.sub(r"\s+", "", evidence.quote)
+            if quote and quote in haystack:
+                grounded.append(evidence)
+                continue
+            grounded.append(_find_quote(text, _DIM_KEYWORDS.get(dim.code, dim.code)))
+        dimensions.append(dim.model_copy(update={"evidence": grounded}))
+    return result.model_copy(update={"dimensions": dimensions})
+
+
+def _merge_risk_flags(result: PreAssessment, l1_flags: list[RiskFlag]) -> PreAssessment:
+    """风险标记以确定性 L1 为准：保留全部 L1 标记，再并入模型给出的合法新增标记。"""
+    merged = list(l1_flags)
+    known = {flag.code for flag in merged}
+    for flag in result.risk_flags:
+        if flag.code not in known:
+            known.add(flag.code)
+            merged.append(flag)
+    return result.model_copy(update={"risk_flags": merged})
+
+
+def finalize_pre_assessment(
+    content: str, *, text: str, rubric: list[dict[str, object]], flags: list[RiskFlag]
+) -> PreAssessment:
+    """LLM 输出统一后处理：去思考链 → JSON 解析 → Pydantic 强校验 → 维度归一 → 证据落地 → 风险合并。"""
+    data = json.loads(_clean_llm_content(content))
+    # 页码容错：模型对纯文本常返回 0，按第 1 页兜底；其余字段仍保持严格校验
+    if isinstance(data, dict) and isinstance(data.get("dimensions"), list):
+        for dim in data["dimensions"]:
+            if not isinstance(dim, dict) or not isinstance(dim.get("evidence"), list):
+                continue
+            for evidence in dim["evidence"]:
+                if isinstance(evidence, dict):
+                    try:
+                        evidence["page"] = max(1, int(evidence.get("page", 1) or 1))
+                    except (TypeError, ValueError):
+                        evidence["page"] = 1
+    result = PreAssessment.model_validate(data)
+    result = _normalize_dimensions(result, rubric)
+    result = _ground_evidence(result, text)
+    return _merge_risk_flags(result, flags)
+
+
 # ───────────────────── Provider（可插拔）─────────────────────
 
 
@@ -264,12 +393,11 @@ class HeuristicProvider:
             "solving": 56 + formula * 3 + figure * 2 - penalty,
             "writing": 60 + length + structure * 2 - penalty,
         }
-        keywords = {"modeling": "模型", "solving": "求解", "writing": "摘要"}
         dimensions = [
             DimensionScore(
                 code=key,
                 score=float(max(0, min(100, raw_scores.get(key, 60)))),
-                evidence=[_find_quote(text, keywords.get(key, key))],
+                evidence=[_find_quote(text, _DIM_KEYWORDS.get(key, key))],
             )
             for key in keys
         ]
@@ -280,7 +408,7 @@ class HeuristicProvider:
 class OpenAICompatibleProvider:
     """可选 provider：OpenAI 兼容 chat/completions + response_format=json_object。
 
-    返回内容一律走 PreAssessment 强校验；校验失败抛异常，由 assess_version 写 FAILED 降级。
+    返回内容统一走 finalize_pre_assessment；校验失败抛异常，由 assess_version 写 FAILED 降级。
     """
 
     def __init__(self, model_id: str, base_url: str, api_key: str, model_name: str) -> None:
@@ -292,14 +420,7 @@ class OpenAICompatibleProvider:
     async def assess(
         self, *, text: str, rubric: list[dict[str, object]], flags: list[RiskFlag]
     ) -> PreAssessment:
-        keys = [str(item["key"]) for item in rubric]
-        system = (
-            "你是数学建模论文的预评级路由器，不是评委。只输出 JSON："
-            '{"dimensions":[{"code":维度键,"score":0-100,"evidence":[{"page":页码,"quote":原文片段}]}],'
-            '"confidence":0-1,"risk_flags":[{"code":风险码,"detail":说明}]}。'
-            f"维度键必须且只能是 {keys}；每条维度分至少一段原文证据；不得编造引用。"
-            "不要输出最终成绩、奖项或申诉意见。"
-        )
+        messages = _build_l2_messages(text=text, rubric=rubric, flags=flags, max_chars=60_000)
         async with httpx.AsyncClient(timeout=settings.ai_timeout_seconds) as http:
             response = await http.post(
                 f"{self._base_url}/chat/completions",
@@ -308,18 +429,79 @@ class OpenAICompatibleProvider:
                     "model": self._model_name,
                     "temperature": 0,
                     "response_format": {"type": "json_object"},
-                    "messages": [
-                        {"role": "system", "content": system},
-                        {"role": "user", "content": text[:60_000]},
-                    ],
+                    "messages": messages,
                 },
             )
             response.raise_for_status()
             content = response.json()["choices"][0]["message"]["content"]
-        result = PreAssessment.model_validate(json.loads(content))
-        if {d.code for d in result.dimensions} != set(keys):
-            raise ValueError("LLM 返回的维度集合与赛事评分细则不一致")
-        return result
+        return finalize_pre_assessment(content, text=text, rubric=rubric, flags=flags)
+
+
+class OllamaProvider:
+    """本机 Ollama provider（默认 qwen3:8b）：/api/chat + format=json，关闭思考链，无需 API Key。
+
+    - 请求带 ``think: false``：qwen3 等混合思考模型默认会先输出大段思考链，L2 只要结论；
+    - ``keep_alive`` 让模型权重常驻显存，避免每篇论文都重新冷启动；
+    - 返回内容走 ``finalize_pre_assessment`` 统一后处理，校验失败由 ``assess_version`` 写 FAILED。
+    """
+
+    def __init__(
+        self,
+        model_id: str,
+        base_url: str,
+        model_name: str,
+        *,
+        timeout: float = 180.0,
+        num_ctx: int = 8192,
+        max_input_chars: int = 6000,
+        num_predict: int = 900,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.model_id = model_id
+        self._base_url = base_url.rstrip("/")
+        self._model_name = model_name
+        self._timeout = timeout
+        self._num_ctx = num_ctx
+        self._max_input_chars = max_input_chars
+        self._num_predict = num_predict
+        self._transport = transport
+
+    async def assess(
+        self, *, text: str, rubric: list[dict[str, object]], flags: list[RiskFlag]
+    ) -> PreAssessment:
+        payload = {
+            "model": self._model_name,
+            "stream": False,
+            "format": "json",
+            "think": False,
+            "keep_alive": "10m",
+            "options": {
+                "temperature": 0,
+                "seed": 42,
+                "num_ctx": self._num_ctx,
+                "num_predict": self._num_predict,
+            },
+            "messages": _build_l2_messages(
+                text=text, rubric=rubric, flags=flags, max_chars=self._max_input_chars
+            ),
+        }
+        async with httpx.AsyncClient(timeout=self._timeout, transport=self._transport) as http:
+            response = await http.post(f"{self._base_url}/api/chat", json=payload)
+            response.raise_for_status()
+            content = response.json()["message"]["content"]
+        return finalize_pre_assessment(content, text=text, rubric=rubric, flags=flags)
+
+    async def list_models(self) -> list[str]:
+        """列出 Ollama 已安装模型名，用于管理端状态展示。"""
+        async with httpx.AsyncClient(timeout=5.0, transport=self._transport) as http:
+            response = await http.get(f"{self._base_url}/api/tags")
+            response.raise_for_status()
+            data = response.json()
+        return [
+            str(item["name"])
+            for item in data.get("models", [])
+            if isinstance(item, dict) and item.get("name")
+        ]
 
 
 _ai_semaphore: asyncio.Semaphore | None = None
@@ -337,22 +519,103 @@ def _get_ai_semaphore() -> asyncio.Semaphore:
 
 
 def get_provider() -> AIProvider:
-    if settings.ai_provider == "openai_compatible":
+    """按 AI_PROVIDER 构造 provider；未知取值直接报错，避免拼写错误被静默降级成启发式。"""
+    provider = settings.ai_provider.strip().lower()
+    if provider == "ollama":
+        if not (settings.ai_ollama_base_url and settings.ai_ollama_model):
+            raise ValueError("AI_PROVIDER=ollama 需配置 AI_OLLAMA_BASE_URL/AI_OLLAMA_MODEL")
+        return OllamaProvider(
+            settings.resolved_ai_model_id,
+            settings.ai_ollama_base_url,
+            settings.ai_ollama_model,
+            timeout=settings.ai_ollama_timeout_seconds,
+            num_ctx=settings.ai_ollama_num_ctx,
+            max_input_chars=settings.ai_ollama_max_input_chars,
+            num_predict=settings.ai_ollama_num_predict,
+        )
+    if provider == "openai_compatible":
         if not (settings.ai_base_url and settings.ai_api_key and settings.ai_model_name):
             raise ValueError("AI_PROVIDER=openai_compatible 需配置 AI_BASE_URL/AI_API_KEY/AI_MODEL_NAME")
         return OpenAICompatibleProvider(
-            settings.ai_model_id, settings.ai_base_url, settings.ai_api_key, settings.ai_model_name
+            settings.resolved_ai_model_id,
+            settings.ai_base_url,
+            settings.ai_api_key,
+            settings.ai_model_name,
         )
-    return HeuristicProvider(settings.ai_model_id)
+    if provider == "heuristic":
+        return HeuristicProvider(settings.resolved_ai_model_id)
+    raise ValueError(
+        f"未知的 AI_PROVIDER：{settings.ai_provider}（可选 heuristic / ollama / openai_compatible）"
+    )
+
+
+def _ollama_model_ready(models: list[str], model_name: str) -> bool:
+    """Ollama 列表里可能带 :latest 等标签，未写标签的配置按同名前缀也算已安装。"""
+    if model_name in models:
+        return True
+    if ":" not in model_name:
+        return any(name.split(":", 1)[0] == model_name for name in models)
+    return False
+
+
+async def provider_status() -> dict[str, object]:
+    """当前 AI 引擎配置与可用性，管理端用来展示「这次用的是哪个模型」。"""
+    status: dict[str, object] = {
+        "provider": settings.ai_provider,
+        "model_id": settings.resolved_ai_model_id,
+        "prompt_version": settings.ai_prompt_version,
+        "reachable": True,
+        "available_models": [],
+        "detail": "",
+    }
+    try:
+        provider = get_provider()
+    except ValueError as exc:
+        status["reachable"] = False
+        status["detail"] = str(exc)
+        return status
+
+    if isinstance(provider, HeuristicProvider):
+        status["detail"] = "离线启发式规则（不调用大模型），结果确定、无外部依赖"
+        return status
+    if isinstance(provider, OllamaProvider):
+        try:
+            models = await provider.list_models()
+        except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+            status["reachable"] = False
+            status["detail"] = f"无法连接本机 Ollama（{settings.ai_ollama_base_url}）：{exc}"[:300]
+            return status
+        status["available_models"] = models
+        if _ollama_model_ready(models, settings.ai_ollama_model):
+            status["detail"] = f"本机 Ollama 模型 {settings.ai_ollama_model} 可用"
+        else:
+            status["reachable"] = False
+            status["detail"] = (
+                f"Ollama 已启动，但未找到模型 {settings.ai_ollama_model}；"
+                f"可执行 ollama pull {settings.ai_ollama_model}"
+            )
+        return status
+    status["detail"] = "OpenAI 兼容端点（调用失败时按规则降级为「无 AI 参考」）"
+    return status
 
 
 # ───────────────────── 主流程：预评级 ─────────────────────
 
 
 async def assess_version(
-    session: AsyncSession, version_id: str, competition: Competition, actor: User
+    session: AsyncSession,
+    version_id: str,
+    competition: Competition,
+    actor: User,
+    *,
+    provider: AIProvider | None = None,
 ) -> AIReviewRecord:
-    """对单个版本做 L1→L2 预评级，幂等复用；失败写 FAILED 不抛给调用方。"""
+    """对单个版本做 L1→L2 预评级，幂等复用；失败写 FAILED 不抛给调用方。
+
+    ``provider`` 显式传入时覆盖全局配置（种子演示数据固定用启发式，避免启动时调用真实模型）；
+    model_id 与幂等键随实际 provider 走，不同模型的评估结果各自留档、互不覆盖。
+    """
+    model_id = provider.model_id if provider is not None else settings.resolved_ai_model_id
     version = await session.get(SubmissionVersion, version_id)
     if version is None:
         raise LookupError("版本不存在")
@@ -376,7 +639,7 @@ async def assess_version(
         await session.execute(
             select(AIReviewRecord).where(
                 AIReviewRecord.version_id == version_id,
-                AIReviewRecord.model_id == settings.ai_model_id,
+                AIReviewRecord.model_id == model_id,
                 AIReviewRecord.prompt_version == prompt_version,
                 AIReviewRecord.input_hash == input_hash,
             )
@@ -387,7 +650,7 @@ async def assess_version(
 
     record = existing or AIReviewRecord(
         version_id=version_id,
-        model_id=settings.ai_model_id,
+        model_id=model_id,
         prompt_version=prompt_version,
         input_hash=input_hash,
     )
@@ -432,8 +695,9 @@ async def assess_version(
             record.dimension_json = None
         else:
             try:
+                active_provider = provider or get_provider()
                 async with _get_ai_semaphore():
-                    assessment = await get_provider().assess(text=text, rubric=rubric, flags=flags)
+                    assessment = await active_provider.assess(text=text, rubric=rubric, flags=flags)
                 record.suggested_score = compute_total(
                     {d.code: d.score for d in assessment.dimensions}, rubric
                 )
@@ -441,6 +705,10 @@ async def assess_version(
                 record.dimension_json = json.dumps(
                     [d.model_dump(mode="json") for d in assessment.dimensions],
                     ensure_ascii=False,
+                )
+                # 风险标记 = 确定性 L1 标记 ∪ 模型补充的合法标记（finalize 已做校验与合并）
+                record.risk_flags_json = json.dumps(
+                    [f.model_dump(mode="json") for f in assessment.risk_flags], ensure_ascii=False
                 )
                 record.evaluation_level = EvaluationLevel.L2.value
                 record.status = AIReviewStatus.SUCCEEDED.value
@@ -462,6 +730,7 @@ async def assess_version(
         actor=actor,
         after={
             "version_id": version_id,
+            "model_id": model_id,
             "status": record.status,
             "level": record.evaluation_level,
             "score": record.suggested_score,

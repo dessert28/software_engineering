@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import uuid
 
+import pytest
 import pytest_asyncio
 from httpx import AsyncClient
 from sqlalchemy import select
@@ -21,6 +22,7 @@ from app.core.constants import (
 )
 from app.db.session import SessionLocal
 from app.models import (
+    AIReviewRecord,
     BlobObject,
     Competition,
     Enrollment,
@@ -492,3 +494,116 @@ async def test_daily_budget_zero_skips_l2(
     assert records
     assert all(r["status"] == "SKIPPED" for r in records)
     assert all(r["suggested_score"] is None for r in records)
+
+
+# ───────────────────── 6. 本地 Ollama 模型接入 ─────────────────────
+async def test_assess_with_ollama_provider_records_model_id(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    ai_data: dict[str, str],
+    monkeypatch,
+) -> None:
+    from app.core.config import settings
+    from app.services import ai
+
+    monkeypatch.setattr(settings, "ai_provider", "ollama")
+    monkeypatch.setattr(settings, "ai_model_id", "")
+    monkeypatch.setattr(settings, "ai_ollama_model", "qwen3:8b")
+
+    async def fake_assess(self, *, text, rubric, flags):
+        """替身模型：只验证装配与留档，不访问真实 Ollama。"""
+        return ai.PreAssessment(
+            dimensions=[
+                ai.DimensionScore(
+                    code="modeling", score=84.0, evidence=[ai.Evidence(page=1, quote=text[:20])]
+                ),
+                ai.DimensionScore(
+                    code="solving", score=76.0, evidence=[ai.Evidence(page=1, quote=text[:20])]
+                ),
+                ai.DimensionScore(
+                    code="writing", score=68.0, evidence=[ai.Evidence(page=1, quote=text[:20])]
+                ),
+            ],
+            confidence=0.72,
+            risk_flags=flags,
+        )
+
+    monkeypatch.setattr(ai.OllamaProvider, "assess", fake_assess)
+
+    resp = await client.post(
+        f"/api/submissions/{ai_data['submission_id']}/ai-assessment",
+        headers=admin_headers,
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["model_id"] == "ollama:qwen3:8b"
+    assert data["status"] == "SUCCEEDED"
+    assert data["evaluation_level"] == "L2"
+    assert data["authority"] == "ADVISORY"
+    assert data["suggested_score"] == pytest.approx(84 * 0.4 + 76 * 0.4 + 68 * 0.2)
+
+    async with SessionLocal() as session:
+        row = (
+            await session.execute(
+                select(AIReviewRecord).where(AIReviewRecord.id == data["id"])
+            )
+        ).scalar_one()
+        assert row.model_id == "ollama:qwen3:8b"
+        assert row.status == "SUCCEEDED"
+
+    # 同一输入再次评估：命中幂等键直接复用，不重复调用模型
+    calls = 0
+
+    async def counting_assess(self, *, text, rubric, flags):
+        nonlocal calls
+        calls += 1
+        return await fake_assess(self, text=text, rubric=rubric, flags=flags)
+
+    monkeypatch.setattr(ai.OllamaProvider, "assess", counting_assess)
+    again = await client.post(
+        f"/api/submissions/{ai_data['submission_id']}/ai-assessment",
+        headers=admin_headers,
+    )
+    assert again.status_code == 200, again.text
+    assert again.json()["id"] == data["id"]
+    assert calls == 0
+
+
+async def test_ai_status_endpoint_reports_model_and_permissions(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    captain_headers: dict[str, str],
+    monkeypatch,
+) -> None:
+    from app.core.config import settings
+    from app.services import ai
+
+    # 默认配置：离线启发式
+    default = await client.get("/api/ai/status", headers=admin_headers)
+    assert default.status_code == 200, default.text
+    assert default.json()["provider"] == "heuristic"
+    assert default.json()["model_id"] == "heuristic-local-v1"
+    assert default.json()["reachable"] is True
+
+    # 非管理员不可查看引擎状态
+    forbidden = await client.get("/api/ai/status", headers=captain_headers)
+    assert forbidden.status_code == 403
+
+    # 切到 Ollama：返回实际模型标识与已安装模型清单
+    monkeypatch.setattr(settings, "ai_provider", "ollama")
+    monkeypatch.setattr(settings, "ai_model_id", "")
+    monkeypatch.setattr(settings, "ai_ollama_model", "qwen3:8b")
+
+    async def fake_models(self) -> list[str]:
+        return ["qwen3:8b", "deepseek-r1:7b"]
+
+    monkeypatch.setattr(ai.OllamaProvider, "list_models", fake_models)
+
+    resp = await client.get("/api/ai/status", headers=admin_headers)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["provider"] == "ollama"
+    assert body["model_id"] == "ollama:qwen3:8b"
+    assert body["reachable"] is True
+    assert body["available_models"] == ["qwen3:8b", "deepseek-r1:7b"]
+    assert body["prompt_version"]

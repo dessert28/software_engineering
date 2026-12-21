@@ -573,6 +573,8 @@ export interface AIReviewOut {
   version_id: string
   submission_id?: string | null
   team_name?: string | null
+  /** 产出该条预评级的模型标识，如 heuristic-local-v1 / ollama:qwen3:8b */
+  model_id: string
   suggested_score: number | null
   confidence: number | null
   evaluation_level: 'L1' | 'L2'
@@ -593,6 +595,16 @@ export interface AssessSummary {
   skipped: number
   failed: number
   records: AIReviewOut[]
+}
+
+/** AI 预评级引擎状态：当前 provider / 模型与可用性 */
+export interface AIStatus {
+  provider: 'heuristic' | 'ollama' | 'openai_compatible' | string
+  model_id: string
+  prompt_version: string
+  reachable: boolean
+  available_models: string[]
+  detail: string | null
 }
 
 /** 确定性复审触发记录 */
@@ -1313,6 +1325,8 @@ export const api = {
     }),
 
   // ── AI 预评级（ADVISORY，永不进入成绩）──
+  /** 端点0：当前 AI 引擎状态（正在用哪个模型、是否在线） */
+  aiStatus: () => request<AIStatus>('/ai/status'),
   /** 端点1：触发该赛事全部已提交作品的预评级 */
   aiAssess: (competitionId: string) =>
     request<AssessSummary>(`/competitions/${competitionId}/ai/assess`, { method: 'POST' }),
