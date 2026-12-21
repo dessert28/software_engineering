@@ -21,6 +21,7 @@ from app.routers import exports as exports_router
 from app.routers import jobs as jobs_router
 from app.routers import notifications as notifications_router
 from app.routers import ocr as ocr_router
+from app.routers import paper_library as paper_library_router
 from app.routers import results as results_router
 from app.routers import review_ops as review_ops_router
 from app.routers import reviews as reviews_router
@@ -114,6 +115,7 @@ for module in (
     statistics_router,
     collaboration_router,
     ai_assessments_router,
+    paper_library_router,
     users_router,
     rule_profiles_router,
     ocr_router,

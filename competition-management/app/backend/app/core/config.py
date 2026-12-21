@@ -72,6 +72,11 @@ class Settings(BaseSettings):
     worker_poll_seconds: float = 1.0
     job_retry_base_seconds: int = 30
 
+    # ── 论文库（按赛事分类收集论文 + 同赛事批量评级）────────────
+    # 从 2027 年起为每年生成 5 类赛事档案（校预赛6月/校决赛6月/国赛9月/国赛决赛10月/美赛1月）
+    paper_library_start_year: int = 2027
+    paper_library_end_year: int = 2031
+
     # ── AI 预评级（评审侧）──────────────────────────────────
     # heuristic：离线启发式（默认，零依赖）；
     # ollama：本机 Ollama 模型（如 qwen3:8b），无需 API Key、断网可跑；

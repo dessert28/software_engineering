@@ -9,6 +9,7 @@ import {
   CheckCircleOutlined,
   ExportOutlined,
   FileSearchOutlined,
+  FolderOpenOutlined,
   LogoutOutlined,
   RobotOutlined,
   SafetyCertificateOutlined,
@@ -47,6 +48,7 @@ const ROUTE_META: { prefix: string; title: string; badge: string }[] = [
   { prefix: '/school-review', title: '提交前学校审核工作台', badge: '校级格式规范与脱敏初审' },
   { prefix: '/judge', title: '双盲匿名评审工作台', badge: 'MaterialRef 隔离 · 防锚定模式' },
   { prefix: '/ai-assessments', title: 'AI 预评级与分流队列', badge: 'ADVISORY 路由参考 · 永不进加权' },
+  { prefix: '/paper-library', title: '论文库与赛事批量评级', badge: '5 类赛事 · 2027 起分类收集' },
   { prefix: '/review-ops', title: '评审运营与复核调度', badge: '回避冲突 · 异常替换 · 边界复核' },
   { prefix: '/results', title: '成绩公示与名额划线', badge: '比例划线 · 人工裁定后统一发布' },
   { prefix: '/appeals', title: '申诉与复核受理', badge: '异议留痕 · 人工裁定' },
@@ -164,11 +166,18 @@ export default function AppLayout() {
       )
     }
     if (hasRole('ADMIN')) {
-      reviewChildren.push({
-        key: '/review-ops',
-        icon: <SafetyCertificateOutlined />,
-        label: <Link to="/review-ops">评审运营台</Link>,
-      })
+      reviewChildren.push(
+        {
+          key: '/paper-library',
+          icon: <FolderOpenOutlined />,
+          label: <Link to="/paper-library">论文库与批量评级</Link>,
+        },
+        {
+          key: '/review-ops',
+          icon: <SafetyCertificateOutlined />,
+          label: <Link to="/review-ops">评审运营台</Link>,
+        },
+      )
     }
     if (hasRole('CAPTAIN', 'MEMBER', 'TEACHER', 'ADMIN')) {
       reviewChildren.push({
@@ -235,6 +244,7 @@ export default function AppLayout() {
     '/collaboration',
     '/judge',
     '/ai-assessments',
+    '/paper-library',
     '/review-ops',
     '/results',
     '/appeals',

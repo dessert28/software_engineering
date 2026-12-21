@@ -911,3 +911,92 @@ class ResultRevision(Base, TimestampMixin):
     __table_args__ = (
         UniqueConstraint("competition_id", "revision_no", name="uq_result_revision_no"),
     )
+
+
+# ─────────────── 26. PaperLibrary（论文库：赛事分类收集 + 批量评级）───────────────
+class PaperLibraryEvent(Base, TimestampMixin):
+    """论文库赛事档案：2027 年起每年的校预赛/校决赛/国赛/国赛决赛/美赛五类。"""
+
+    __tablename__ = "paper_library_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    year: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    code: Mapped[str] = mapped_column(String(60), nullable=False)
+    name: Mapped[str] = mapped_column(String(120), nullable=False)
+    month: Mapped[int] = mapped_column(Integer, nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("year", "code", name="uq_paper_library_event_year_code"),
+    )
+
+
+class PaperLibraryPaper(Base, TimestampMixin):
+    """论文库中的单篇论文：归属某一赛事，保存原文件、解析正文与上传人。"""
+
+    __tablename__ = "paper_library_papers"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    event_id: Mapped[str] = mapped_column(
+        ForeignKey("paper_library_events.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    original_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    storage_key: Mapped[str] = mapped_column(String(255), nullable=False)
+    md5: Mapped[str] = mapped_column(String(32), nullable=False)
+    size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    mime_type: Mapped[str | None] = mapped_column(String(120))
+    parse_status: Mapped[str] = mapped_column(
+        String(20), default="NOT_PARSED", nullable=False
+    )
+    parse_method: Mapped[str | None] = mapped_column(String(30))
+    parse_reason: Mapped[str | None] = mapped_column(Text)
+    parsed_text: Mapped[str | None] = mapped_column(Text)
+    uploaded_by: Mapped[str | None] = mapped_column(ForeignKey("users.id"))
+
+    __table_args__ = (
+        UniqueConstraint("event_id", "md5", name="uq_paper_library_event_md5"),
+    )
+
+
+class PaperLibraryAssessment(Base, TimestampMixin):
+    """论文库评级结果：同一论文同一模型同一提示词同一输入哈希幂等，留存完整指标证据。"""
+
+    __tablename__ = "paper_library_assessments"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
+    paper_id: Mapped[str] = mapped_column(
+        ForeignKey("paper_library_papers.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    event_id: Mapped[str] = mapped_column(
+        ForeignKey("paper_library_events.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    model_id: Mapped[str] = mapped_column(String(120), nullable=False)
+    prompt_version: Mapped[str] = mapped_column(String(40), nullable=False)
+    input_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    status: Mapped[str] = mapped_column(
+        String(20), default=AIReviewStatus.PENDING.value, nullable=False, index=True
+    )
+    evaluation_level: Mapped[str] = mapped_column(String(4), default="L1", nullable=False)
+    total_score: Mapped[float | None] = mapped_column()
+    grade: Mapped[str | None] = mapped_column(String(20))
+    confidence: Mapped[float | None] = mapped_column()
+    groups_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    indicators_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    ai_trace_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    logic_fault_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    risk_flags_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    features_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
+    level_reason: Mapped[str | None] = mapped_column(Text)
+    error_message: Mapped[str | None] = mapped_column(Text)
+    authority: Mapped[str] = mapped_column(
+        String(20), default=ScoreAuthority.ADVISORY.value, nullable=False
+    )
+    assessed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        UniqueConstraint(
+            "paper_id", "model_id", "prompt_version", "input_hash",
+            name="uq_paper_library_assessment_idem",
+        ),
+    )

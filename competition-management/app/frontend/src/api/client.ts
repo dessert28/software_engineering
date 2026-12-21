@@ -650,6 +650,84 @@ export interface AIQuickAssessResult {
   error_message: string | null
 }
 
+/** ─────────────── 论文库：按赛事分类收集 + 同赛事全部论文批量评级 ─────────────── */
+export interface PaperLibraryEvent {
+  id: string
+  year: number
+  code: string
+  name: string
+  month: number
+  sort_order: number
+  title: string
+  paper_count: number
+  assessed_count: number
+}
+
+export interface PaperLibraryAssessmentSummary {
+  id: string
+  model_id: string
+  prompt_version: string
+  status: string
+  evaluation_level: 'L1' | 'L2'
+  total_score: number | null
+  grade: string | null
+  confidence: number | null
+  groups: AIGroupScore[]
+  assessed_at: string | null
+  level_reason: string | null
+  error_message: string | null
+}
+
+export interface PaperLibraryAssessmentDetail extends PaperLibraryAssessmentSummary {
+  indicators: AIIndicatorScore[]
+  ai_trace: Record<string, unknown>
+  logic_fault: Record<string, unknown>
+  risk_flags: RiskFlag[]
+  features: Record<string, unknown>
+  authority: string
+}
+
+export interface PaperLibraryPaper {
+  id: string
+  event_id: string
+  title: string
+  original_name: string
+  size_bytes: number
+  mime_type: string | null
+  parse_status: string
+  parse_method: string | null
+  parse_reason: string | null
+  parsed_chars: number
+  created_at: string
+  latest_assessment: PaperLibraryAssessmentSummary | null
+}
+
+export interface PaperLibraryPaperDetail {
+  id: string
+  event_id: string
+  event_title: string
+  title: string
+  original_name: string
+  size_bytes: number
+  mime_type: string | null
+  parse_status: string
+  parse_method: string | null
+  parse_reason: string | null
+  parsed_chars: number
+  created_at: string
+  assessment: PaperLibraryAssessmentDetail | null
+}
+
+export interface PaperLibraryBatchResult {
+  event_id: string
+  event_title: string
+  total: number
+  newly_assessed: number
+  reused: number
+  failed: number
+  papers: PaperLibraryPaper[]
+}
+
 /** 确定性复审触发记录 */
 export interface EscalationOut {
   id: string
@@ -1411,5 +1489,29 @@ export const api = {
     request<EscalationOut>(`/ai/escalations/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(body),
+    }),
+
+  // ── 论文库：按赛事分类收集 + 同赛事全部论文批量评级 ──
+  paperLibraryEvents: () => request<PaperLibraryEvent[]>('/paper-library/events'),
+  paperLibraryPapers: (eventId: string) =>
+    request<PaperLibraryPaper[]>(`/paper-library/events/${eventId}/papers`),
+  paperLibraryUpload: (eventId: string, file: File, title?: string) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    if (title?.trim()) fd.append('title', title.trim())
+    return request<PaperLibraryPaper>(`/paper-library/events/${eventId}/papers`, {
+      method: 'POST',
+      body: fd,
+    })
+  },
+  paperLibraryAssess: (eventId: string) =>
+    request<PaperLibraryBatchResult>(`/paper-library/events/${eventId}/assess`, {
+      method: 'POST',
+    }),
+  paperLibraryPaperDetail: (paperId: string) =>
+    request<PaperLibraryPaperDetail>(`/paper-library/papers/${paperId}`),
+  paperLibraryDeletePaper: (paperId: string) =>
+    request<{ deleted: boolean }>(`/paper-library/papers/${paperId}`, {
+      method: 'DELETE',
     }),
 }

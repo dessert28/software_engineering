@@ -1047,6 +1047,11 @@ async def seed_if_empty(session: AsyncSession) -> dict[str, int]:
 
     await seed_demo_notifications(session)
 
+    # 论文库：2027 年起每年的 5 类赛事档案（幂等，独立于赛事业务表）
+    from app.services.paper_library import seed_paper_library_events
+
+    created["paper_library_events"] = await seed_paper_library_events(session)
+
     await session.flush()
     return created
 

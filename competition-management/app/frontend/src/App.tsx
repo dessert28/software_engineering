@@ -17,6 +17,7 @@ const JudgeTasksPage = lazy(() => import('./pages/JudgeTasksPage'))
 const LoginPage = lazy(() => import('./pages/LoginPage'))
 const MyTeamPage = lazy(() => import('./pages/MyTeamPage'))
 const NotificationsPage = lazy(() => import('./pages/NotificationsPage'))
+const PaperLibraryPage = lazy(() => import('./pages/PaperLibraryPage'))
 const ResultsPage = lazy(() => import('./pages/ResultsPage'))
 const RegisterPage = lazy(() => import('./pages/RegisterPage'))
 const ReviewOpsPage = lazy(() => import('./pages/ReviewOpsPage'))
@@ -142,6 +143,14 @@ export default function AppRoutes() {
             element={
               <RequireRole roles={['CAPTAIN', 'MEMBER', 'TEACHER', 'ADMIN']}>
                 <CollaborationPage />
+              </RequireRole>
+            }
+          />
+          <Route
+            path="paper-library"
+            element={
+              <RequireRole roles={['ADMIN']}>
+                <PaperLibraryPage />
               </RequireRole>
             }
           />
