@@ -1,14 +1,17 @@
 import { useState, type ReactNode } from 'react'
+import { InboxOutlined } from '@ant-design/icons'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Alert,
   App,
   Button,
   Card,
+  Col,
   Descriptions,
   Empty,
   Input,
   Modal,
+  Row,
   Select,
   Space,
   Spin,
@@ -17,11 +20,15 @@ import {
   Tag,
   Tooltip,
   Typography,
+  Upload,
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 
 import {
   api,
+  type AIEvidence,
+  type AIIndicatorScore,
+  type AIQuickAssessResult,
   type AIReviewOut,
   type AIRiskFlagsOut,
   type AssessSummary,
@@ -80,6 +87,25 @@ function aiProviderLabel(provider: string): string {
       return provider
   }
 }
+
+function gradeColor(grade: string | null | undefined): string {
+  switch (grade) {
+    case '优秀':
+      return 'gold'
+    case '良好':
+      return 'green'
+    case '中等':
+      return 'cyan'
+    case '及格':
+      return 'orange'
+    case '不及格':
+      return 'red'
+    default:
+      return 'default'
+  }
+}
+
+const { Dragger } = Upload
 
 /** 风险标记以 Tag 展示，detail 放 Tooltip，避免列过宽。 */
 function riskFlagTags(flags: RiskFlag[]): ReactNode {
@@ -146,6 +172,12 @@ export default function AIPreAssessmentPage() {
       void qc.invalidateQueries({ queryKey: ['ai-assessments'] })
       message.success(`预评级完成：共 ${summary.total} 项，成功 ${summary.succeeded} 项`)
     },
+    onError: (e: Error) => message.error(e.message),
+  })
+
+  const quickAssess = useMutation({
+    mutationFn: (file: File) => api.aiQuickAssess(file),
+    onSuccess: (result) => message.success(`评级完成：${result.total_score.toFixed(1)} 分（${result.grade}）`),
     onError: (e: Error) => message.error(e.message),
   })
 
@@ -232,6 +264,12 @@ export default function AIPreAssessmentPage() {
       dataIndex: 'suggested_score',
       width: 110,
       render: (v: number | null) => (v == null ? '—' : v.toFixed(2)),
+    },
+    {
+      title: '质量等级',
+      dataIndex: 'grade',
+      width: 90,
+      render: (v: string | null) => (v ? <Tag color={gradeColor(v)}>{v}</Tag> : '—'),
     },
     {
       title: '置信度',
@@ -361,8 +399,8 @@ export default function AIPreAssessmentPage() {
           AI 预评级
         </Typography.Title>
         <Typography.Text type="secondary">
-          作品正式提交后自动预评级：规则粗筛（L1）后由当前 AI 模型做结构化深评（L2），正文不可提取或模型不可用时按 L1
-          规则兜底给出参考分，每篇提交都有评级结果；复审触发仍由确定性规则判定。
+          评级标准（4 个一级 / 11 个二级指标）：逻辑严密性 22% · 方法合理性 24% · 模型创新性 22% · 结果有效性 32%；
+          作品正式提交后自动预评级，也可直接在下方上传论文即时评级。
         </Typography.Text>
       </div>
 
@@ -403,6 +441,50 @@ export default function AIPreAssessmentPage() {
               }
             />
           )}
+
+          <Card
+            size="small"
+            title="上传论文快速评级"
+            extra={
+              <Typography.Text type="secondary">
+                按 4 个一级指标 / 11 个二级指标标准 · 即传即评，不占用正式提交
+              </Typography.Text>
+            }
+          >
+            <Dragger
+              accept=".md,.markdown,.txt,.pdf,.docx,.doc"
+              multiple={false}
+              showUploadList={false}
+              disabled={quickAssess.isPending}
+              beforeUpload={(file) => {
+                quickAssess.mutate(file)
+                return false
+              }}
+            >
+              <p className="ant-upload-drag-icon">
+                <InboxOutlined />
+              </p>
+              <p className="ant-upload-text">点击或拖拽论文文件到此窗口，立即按评级标准给出评分</p>
+              <p className="ant-upload-hint">
+                支持 PDF / DOCX / MD / TXT；输出综合总分、质量等级、4 个一级指标与 11 个二级指标得分及原文证据，
+                并给出 AI 辅助痕迹与逻辑断层检测
+              </p>
+            </Dragger>
+            {quickAssess.isPending && (
+              <div style={{ textAlign: 'center', padding: 20 }}>
+                <Spin tip="正在按评级标准分析论文，请稍候…" />
+              </div>
+            )}
+            {quickAssess.isError && (
+              <Alert
+                style={{ marginTop: 12 }}
+                type="error"
+                showIcon
+                message={(quickAssess.error as Error).message}
+              />
+            )}
+            {quickAssess.data && <QuickAssessResultView data={quickAssess.data} />}
+          </Card>
 
           <Select
             style={{ width: '100%', maxWidth: 460 }}
@@ -576,6 +658,91 @@ function RiskDetails({ data }: { data: AIRiskFlagsOut }) {
       <Typography.Text type="secondary">
         以上仅为风险提示，不展示 AI 分数或置信度，以避免对人工评审产生锚定效应。
       </Typography.Text>
+    </Space>
+  )
+}
+
+/** 上传论文即时评级结果：总分/等级 + 4 个一级指标 + 11 个二级指标证据 + 两项辅助检测。 */
+function QuickAssessResultView({ data }: { data: AIQuickAssessResult }) {
+  const indicatorColumns: ColumnsType<AIIndicatorScore> = [
+    { title: '一级指标', dataIndex: 'group_label', width: 110 },
+    { title: '二级指标', dataIndex: 'label', width: 140 },
+    {
+      title: '权重',
+      dataIndex: 'weight',
+      width: 70,
+      render: (v: number) => `${v}%`,
+    },
+    {
+      title: '得分',
+      dataIndex: 'score',
+      width: 80,
+      render: (v: number) => (
+        <Typography.Text strong style={{ color: v >= 80 ? '#389e0d' : v < 60 ? '#cf1322' : undefined }}>
+          {v.toFixed(1)}
+        </Typography.Text>
+      ),
+    },
+    {
+      title: '证据（原文片段）',
+      dataIndex: 'evidence',
+      render: (items: AIEvidence[]) =>
+        items.length ? (
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            「{items[0].quote.length > 80 ? `${items[0].quote.slice(0, 80)}…` : items[0].quote}」
+          </Typography.Text>
+        ) : (
+          '—'
+        ),
+    },
+  ]
+
+  const trace = data.ai_trace as Record<string, string | number>
+  const fault = data.logic_fault as Record<string, string | number>
+
+  return (
+    <Space direction="vertical" size={12} style={{ width: '100%', marginTop: 12 }}>
+      <Space wrap size={8}>
+        <Typography.Text strong>{data.filename}</Typography.Text>
+        <Tag>{data.model_id}</Tag>
+        <Tag color={data.evaluation_level === 'L2' ? 'purple' : 'blue'}>
+          {EVALUATION_LEVEL_LABEL[data.evaluation_level] ?? data.evaluation_level}
+        </Tag>
+        <Tag color={gradeColor(data.grade)}>{data.grade}</Tag>
+        {riskFlagTags(data.risk_flags)}
+      </Space>
+      <Space wrap size="large" align="end">
+        <Statistic title="综合总分" value={data.total_score} precision={1} suffix="分" />
+        <Statistic title="置信度" value={data.confidence * 100} precision={0} suffix="%" />
+        <Typography.Text type="secondary">
+          AI 辅助痕迹：{String(trace['AI辅助程度等级'] ?? '—')}（指数{' '}
+          {String(trace['AI辅助痕迹指数A'] ?? '—')}） · 逻辑断层：
+          {String(fault['逻辑断层等级'] ?? '—')}（指数 {String(fault['逻辑断层指数D'] ?? '—')}）
+        </Typography.Text>
+      </Space>
+      <Row gutter={[12, 12]}>
+        {data.groups.map((g) => (
+          <Col span={6} key={g.key}>
+            <Card size="small">
+              <Statistic
+                title={`${g.label} · 占比 ${g.weight}%`}
+                value={g.score}
+                precision={1}
+                suffix="分"
+              />
+            </Card>
+          </Col>
+        ))}
+      </Row>
+      <Table
+        rowKey="key"
+        size="small"
+        pagination={false}
+        columns={indicatorColumns}
+        dataSource={data.indicators}
+      />
+      {data.level_reason && <Alert type="info" showIcon message={data.level_reason} />}
+      {data.error_message && <Alert type="warning" showIcon message={data.error_message} />}
     </Space>
   )
 }

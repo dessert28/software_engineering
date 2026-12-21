@@ -93,10 +93,11 @@ class Settings(BaseSettings):
     ai_ollama_model: str = "qwen3:8b"
     # 本地 8B 模型冷启动（加载权重到显存）可能要几十秒，超时给宽一点
     ai_ollama_timeout_seconds: float = 180.0
-    ai_ollama_num_ctx: int = 8192
-    # 送入模型的正文上限：中文约 1 字 ≈ 1 token，6000 字覆盖摘要/模型/求解主体即可，避免挤爆上下文
-    ai_ollama_max_input_chars: int = 6000
-    ai_ollama_num_predict: int = 900
+    # 11 个二级指标每个都要输出证据片段，输出预算放宽；上下文 16k 容纳提示词 + 正文 + JSON
+    ai_ollama_num_ctx: int = 16384
+    # 送入模型的正文上限：中文约 1 字 ≈ 1 token，8000 字覆盖摘要/模型/求解主体即可，避免挤爆上下文
+    ai_ollama_max_input_chars: int = 8000
+    ai_ollama_num_predict: int = 1800
 
     @property
     def resolved_ai_model_id(self) -> str:

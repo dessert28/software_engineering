@@ -520,18 +520,15 @@ async def test_assess_with_ollama_provider_records_model_id(
     monkeypatch.setattr(settings, "ai_ollama_model", "qwen3:8b")
 
     async def fake_assess(self, *, text, rubric, flags):
-        """替身模型：只验证装配与留档，不访问真实 Ollama。"""
+        """替身模型：只验证装配与留档，不访问真实 Ollama；按 11 项二级指标各给 80 分。"""
         return ai.PreAssessment(
             dimensions=[
                 ai.DimensionScore(
-                    code="modeling", score=84.0, evidence=[ai.Evidence(page=1, quote=text[:20])]
-                ),
-                ai.DimensionScore(
-                    code="solving", score=76.0, evidence=[ai.Evidence(page=1, quote=text[:20])]
-                ),
-                ai.DimensionScore(
-                    code="writing", score=68.0, evidence=[ai.Evidence(page=1, quote=text[:20])]
-                ),
+                    code=str(item["key"]),
+                    score=80.0,
+                    evidence=[ai.Evidence(page=1, quote=text[:20])],
+                )
+                for item in rubric
             ],
             confidence=0.72,
             risk_flags=flags,
@@ -549,7 +546,8 @@ async def test_assess_with_ollama_provider_records_model_id(
     assert data["status"] == "SUCCEEDED"
     assert data["evaluation_level"] == "L2"
     assert data["authority"] == "ADVISORY"
-    assert data["suggested_score"] == pytest.approx(84 * 0.4 + 76 * 0.4 + 68 * 0.2)
+    assert data["suggested_score"] == pytest.approx(80.0)
+    assert data["grade"] == "良好"
 
     async with SessionLocal() as session:
         row = (
@@ -764,14 +762,11 @@ async def test_llm_failure_falls_back_to_rule_score_then_retry_upgrades(
         return ai.PreAssessment(
             dimensions=[
                 ai.DimensionScore(
-                    code="modeling", score=80.0, evidence=[ai.Evidence(page=1, quote=text[:20])]
-                ),
-                ai.DimensionScore(
-                    code="solving", score=70.0, evidence=[ai.Evidence(page=1, quote=text[:20])]
-                ),
-                ai.DimensionScore(
-                    code="writing", score=60.0, evidence=[ai.Evidence(page=1, quote=text[:20])]
-                ),
+                    code=str(item["key"]),
+                    score=80.0,
+                    evidence=[ai.Evidence(page=1, quote=text[:20])],
+                )
+                for item in rubric
             ],
             confidence=0.75,
             risk_flags=flags,
@@ -784,7 +779,7 @@ async def test_llm_failure_falls_back_to_rule_score_then_retry_upgrades(
     assert upgraded["id"] == degraded["id"]
     assert upgraded["status"] == "SUCCEEDED"
     assert upgraded["evaluation_level"] == "L2"
-    assert upgraded["suggested_score"] == pytest.approx(80 * 0.4 + 70 * 0.4 + 60 * 0.2)
+    assert upgraded["suggested_score"] == pytest.approx(80.0)
     assert upgraded["error_message"] is None
 
 
@@ -846,3 +841,154 @@ async def test_submit_paper_automatically_creates_rating(
     assert rows[0]["suggested_score"] is not None
     assert rows[0]["evaluation_level"] == "L2"
     assert rows[0]["authority"] == "ADVISORY"
+
+
+# ───────────────────── 8. 上传论文即时评级（11 项二级指标标准）─────────────────────
+async def test_quick_assess_upload_markdown_returns_full_rubric_result(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+) -> None:
+    from app.services import ai_rubric
+
+    content = _clean_paper_text().encode("utf-8")
+    resp = await client.post(
+        "/api/ai/quick-assess",
+        files={"file": ("我的论文.md", content, "text/markdown")},
+        headers=admin_headers,
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["filename"] == "我的论文.md"
+    assert data["status"] == "SUCCEEDED"
+    assert data["evaluation_level"] == "L2"
+    assert data["model_id"] == "heuristic-local-v1"
+    assert 0 <= data["total_score"] <= 100
+    assert data["grade"] in {"优秀", "良好", "中等", "及格", "不及格"}
+
+    # 4 个一级指标与权重按 题三.py：22 / 24 / 22 / 32
+    assert [g["weight"] for g in data["groups"]] == [22.0, 24.0, 22.0, 32.0]
+    assert [g["label"] for g in data["groups"]] == ["逻辑严密性", "方法合理性", "模型创新性", "结果有效性"]
+
+    # 11 个二级指标齐备，权重合计 100，且每个指标都有证据片段
+    indicators = data["indicators"]
+    assert len(indicators) == 11
+    assert [i["key"] for i in indicators] == [str(item["key"]) for item in ai_rubric.AI_RUBRIC_ITEMS]
+    assert sum(i["weight"] for i in indicators) == pytest.approx(100.0)
+    for ind in indicators:
+        assert 0 <= ind["score"] <= 100
+        assert ind["evidence"], f"指标 {ind['key']} 缺少证据"
+        assert ind["evidence"][0]["quote"]
+
+    # 总分 = 11 项加权；一级指标分 = 组内加权
+    expected_total = sum(i["score"] * i["weight"] for i in indicators) / 100.0
+    assert data["total_score"] == pytest.approx(expected_total, abs=0.02)
+    group_map = ai_rubric.group_scores({i["key"]: i["score"] for i in indicators})
+    for group in data["groups"]:
+        assert group["score"] == pytest.approx(group_map[group["key"]], abs=0.01)
+
+    # 两项辅助检测（题三.py）
+    assert data["ai_trace"]["AI辅助程度等级"] in {"低辅助", "中等辅助", "较高辅助", "高风险辅助"}
+    assert 0.0 <= data["ai_trace"]["AI辅助痕迹指数A"] <= 1.0
+    assert data["logic_fault"]["逻辑断层等级"] in {"低断层", "中等断层", "高断层"}
+    assert 0.0 <= data["logic_fault"]["逻辑断层指数D"] <= 1.0
+
+
+async def test_quick_assess_upload_uses_current_llm_provider(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    monkeypatch,
+) -> None:
+    from app.core.config import settings
+    from app.services import ai
+    from app.services.ai_rubric import AI_RUBRIC_ITEMS
+
+    monkeypatch.setattr(settings, "ai_provider", "ollama")
+    monkeypatch.setattr(settings, "ai_model_id", "")
+    monkeypatch.setattr(settings, "ai_ollama_model", "qwen3:8b")
+
+    scores = {str(item["key"]): 70.0 for item in AI_RUBRIC_ITEMS}
+    scores["logic_connector_density"] = 90.0
+    scores["validation_completeness"] = 95.0
+
+    async def fake_assess(self, *, text, rubric, flags):
+        return ai.PreAssessment(
+            dimensions=[
+                ai.DimensionScore(
+                    code=str(item["key"]),
+                    score=scores[str(item["key"])],
+                    evidence=[ai.Evidence(page=1, quote=text[:20])],
+                )
+                for item in rubric
+            ],
+            confidence=0.88,
+            risk_flags=flags,
+        )
+
+    monkeypatch.setattr(ai.OllamaProvider, "assess", fake_assess)
+
+    resp = await client.post(
+        "/api/ai/quick-assess",
+        files={"file": ("论文.txt", _clean_paper_text().encode("utf-8"), "text/plain")},
+        headers=admin_headers,
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["model_id"] == "ollama:qwen3:8b"
+    assert data["evaluation_level"] == "L2"
+    assert data["confidence"] == pytest.approx(0.88)
+    expected_total = (
+        sum(scores[str(item["key"])] * float(item["weight"]) for item in AI_RUBRIC_ITEMS) / 100.0
+    )
+    assert data["total_score"] == pytest.approx(expected_total, abs=0.02)
+    by_key = {i["key"]: i for i in data["indicators"]}
+    assert by_key["logic_connector_density"]["score"] == 90.0
+    assert by_key["validation_completeness"]["score"] == 95.0
+    assert by_key["consistency"]["score"] == 70.0
+
+
+async def test_quick_assess_unextractable_file_still_gets_rule_score(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+) -> None:
+    resp = await client.post(
+        "/api/ai/quick-assess",
+        files={"file": ("扫描件.doc", b"legacy binary content", "application/msword")},
+        headers=admin_headers,
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()
+    assert data["status"] == "SUCCEEDED"
+    assert data["evaluation_level"] == "L1"
+    assert data["total_score"] > 0
+    assert data["confidence"] <= 0.35
+    assert "兜底" in (data["level_reason"] or "")
+    assert "OCR_REQUIRED" in [f["code"] for f in data["risk_flags"]]
+    assert len(data["indicators"]) == 11
+
+
+async def test_quick_assess_permissions_and_file_validation(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    captain_headers: dict[str, str],
+) -> None:
+    content = "# 测试论文\n摘要：测试".encode()
+    forbidden = await client.post(
+        "/api/ai/quick-assess",
+        files={"file": ("paper.md", content, "text/markdown")},
+        headers=captain_headers,
+    )
+    assert forbidden.status_code == 403
+
+    bad_ext = await client.post(
+        "/api/ai/quick-assess",
+        files={"file": ("paper.exe", b"MZ", "application/octet-stream")},
+        headers=admin_headers,
+    )
+    assert bad_ext.status_code == 415
+
+    empty = await client.post(
+        "/api/ai/quick-assess",
+        files={"file": ("empty.md", b"", "text/markdown")},
+        headers=admin_headers,
+    )
+    assert empty.status_code == 400

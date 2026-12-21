@@ -274,5 +274,5 @@ DEFAULT_AI_THRESHOLDS: dict[str, float] = {
 
 # 预评级提示词与规则版本：幂等键的组成部分，改动即视为新一次评估
 DEFAULT_AI_MODEL_ID = "heuristic-local-v1"
-DEFAULT_AI_PROMPT_VERSION = "v1"
+DEFAULT_AI_PROMPT_VERSION = "v2"
 DEFAULT_AI_RULE_VERSION = "rules-v1"

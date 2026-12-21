@@ -8,19 +8,24 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import tempfile
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import settings
 from app.core.constants import (
     AIReviewStatus,
     AuditAction,
     EscalationStatus,
+    ParseStatus,
     Role,
     SubmissionStatus,
 )
@@ -37,7 +42,8 @@ from app.models import (
     Team,
     User,
 )
-from app.services import ai, audit
+from app.services import ai, ai_rubric, audit
+from app.services.document_parse import ParseResult, parse_document
 
 router = APIRouter(tags=["AI 预评级"])
 
@@ -60,6 +66,8 @@ class AIReviewOut(BaseModel):
     # 产出该条预评级的模型标识（如 heuristic-local-v1 / ollama:qwen3:8b）
     model_id: str
     suggested_score: float | None = None
+    # 按课程评级标准（4 个一级指标 / 11 个二级指标）折算的质量等级
+    grade: str | None = None
     confidence: float | None = None
     evaluation_level: str
     status: str
@@ -89,6 +97,48 @@ class AIStatusOut(BaseModel):
     reachable: bool
     available_models: list[str] = Field(default_factory=list)
     detail: str | None = None
+
+
+class EvidenceOut(BaseModel):
+    page: int
+    quote: str
+
+
+class AIGroupOut(BaseModel):
+    key: str
+    label: str
+    weight: float
+    score: float
+
+
+class AIIndicatorOut(BaseModel):
+    key: str
+    label: str
+    group_key: str
+    group_label: str
+    weight: float
+    score: float
+    evidence: list[EvidenceOut] = Field(default_factory=list)
+
+
+class QuickAssessOut(BaseModel):
+    """上传论文即时评级结果（按 4 个一级指标 / 11 个二级指标标准，不落库）。"""
+
+    filename: str
+    model_id: str
+    evaluation_level: str
+    status: str
+    total_score: float
+    grade: str
+    confidence: float
+    groups: list[AIGroupOut]
+    indicators: list[AIIndicatorOut]
+    ai_trace: dict[str, Any]
+    logic_fault: dict[str, Any]
+    risk_flags: list[RiskFlagOut] = Field(default_factory=list)
+    features: dict[str, Any]
+    level_reason: str | None = None
+    error_message: str | None = None
 
 
 class ReviewRiskFlagsOut(BaseModel):
@@ -146,6 +196,11 @@ def _review_out(record: AIReviewRecord) -> AIReviewOut:
         version_id=record.version_id,
         model_id=record.model_id,
         suggested_score=record.suggested_score,        confidence=record.confidence,
+        grade=(
+            ai_rubric.grade_for_score(float(record.suggested_score))
+            if record.suggested_score is not None
+            else None
+        ),
         evaluation_level=record.evaluation_level,
         status=record.status,
         risk_flags=_parse_risk_flags(record.risk_flags_json),
@@ -212,6 +267,56 @@ async def ai_status(
     _admin: User = Depends(_admin),
 ) -> AIStatusOut:
     return AIStatusOut(**await ai.provider_status())
+
+
+_QUICK_ASSESS_EXT = {".md", ".markdown", ".txt", ".pdf", ".docx", ".doc"}
+
+
+def _parse_uploaded_file(raw: bytes, filename: str, ext: str) -> ParseResult:
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as tmp:
+            tmp.write(raw)
+            tmp_path = Path(tmp.name)
+        return parse_document(tmp_path, filename)
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+@router.post(
+    "/ai/quick-assess",
+    response_model=QuickAssessOut,
+    summary="上传论文快速评级（管理员，按 4 个一级 / 11 个二级指标标准）",
+)
+async def ai_quick_assess(
+    file: UploadFile = File(...),
+    _admin: User = Depends(_admin),
+) -> QuickAssessOut:
+    """直接上传单篇论文即时评级：不落库、不占正式提交额度，返回分组得分、11 项指标证据与辅助检测。"""
+    filename = file.filename or "paper.txt"
+    ext = Path(filename).suffix.lower()
+    if ext not in _QUICK_ASSESS_EXT:
+        raise HTTPException(
+            status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            "仅支持 .md/.txt/.docx/.doc/.pdf 论文文件",
+        )
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "文件为空")
+    if len(raw) > settings.max_upload_bytes:
+        raise HTTPException(
+            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            f"文件超过上限 {settings.max_upload_bytes // (1024 * 1024)} MB",
+        )
+
+    parsed = await asyncio.to_thread(_parse_uploaded_file, raw, filename, ext)
+    text = parsed.text if parsed.status == ParseStatus.PARSED.value else ""
+    parse_note = parsed.reason if parsed.status != ParseStatus.PARSED.value else None
+    result = await ai.quick_assess_text(
+        text=text, original_name=filename, parse_note=parse_note
+    )
+    return QuickAssessOut(filename=filename, **result)
 
 
 # ───────────────────── 1. 批量预评级 ─────────────────────
@@ -338,13 +443,14 @@ async def list_assessments(
         stmt = stmt.where(AIReviewRecord.status == status.value)
 
     rows = (await session.execute(stmt.order_by(AIReviewRecord.created_at.desc()))).all()
-    # 关联查询可能产生重复行，按记录主键去重
-    seen: set[str] = set()
+    # 同一版本同一模型可能存在多轮历史留档（如提示词/评级标准升级），结果表只展示最新一条
+    seen: set[tuple[str, str]] = set()
     out: list[AIReviewOut] = []
     for record, team_name, submission_id in rows:
-        if record.id in seen:
+        key = (record.version_id, record.model_id)
+        if key in seen:
             continue
-        seen.add(record.id)
+        seen.add(key)
         item = _review_out(record)
         item.team_name = team_name
         item.submission_id = submission_id

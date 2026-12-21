@@ -15,7 +15,9 @@ L2 深评只在边界带与候选上跑。provider 可插拔：
 - ollama：本机 Ollama 模型（默认 qwen3:8b），结构化 JSON 输出，离线可跑；
 - openai_compatible：任意 OpenAI 兼容端点，需配置 base_url/api_key/model_name。
 所有 LLM 输出都必须经过同一套后处理（去思考链 → Pydantic 强校验 → 维度归一 → 证据落地 → 风险合并），
-校验不通过即写 FAILED 降级为「无 AI 参考」。
+校验不通过或模型不可用时按 L1 规则兜底给出参考分（非模型结论），保证每篇作品都有评级结果。
+
+评级标准（4 个一级指标 / 11 个二级指标 / 综合等级 / AI 辅助痕迹 / 逻辑断层）见 app/services/ai_rubric.py。
 """
 
 from __future__ import annotations
@@ -39,7 +41,6 @@ from app.core.constants import (
     DEFAULT_AI_MODEL_ID,
     DEFAULT_AI_RULE_VERSION,
     DEFAULT_AI_THRESHOLDS,
-    RUBRIC_ITEMS,
     AIReviewStatus,
     EscalationRuleCode,
     EscalationStatus,
@@ -60,9 +61,9 @@ from app.models import (
     SubmissionVersion,
     User,
 )
-from app.services import audit
+from app.services import ai_rubric, audit
 from app.services.document_parse import parse_blob
-from app.services.rules import compute_total, parse_rubric
+from app.services.rules import compute_total
 
 # ───────────────────── 结构化输出契约 ─────────────────────
 
@@ -86,7 +87,7 @@ class RiskFlag(BaseModel):
 class PreAssessment(BaseModel):
     """L2 强校验契约：每条维度分必须有至少一处证据，无证据即判无效。"""
 
-    dimensions: list[DimensionScore] = Field(min_length=1, max_length=10)
+    dimensions: list[DimensionScore] = Field(min_length=1, max_length=20)
     confidence: float = Field(ge=0, le=1)
     risk_flags: list[RiskFlag] = Field(default_factory=list)
 
@@ -235,7 +236,22 @@ def should_run_l2(
 
 # ───────────────────── LLM 提示词与输出后处理（各 provider 共用）─────────────────────
 
-_DIM_KEYWORDS = {"modeling": "模型", "solving": "求解", "writing": "摘要"}
+_DIM_KEYWORDS = {
+    "logic_connector_density": "因此",
+    "consistency": "假设",
+    "method_fitness": "模型",
+    "alternative_comparison": "对比",
+    "parameter_reasonableness": "参数",
+    "new_method_citation": "参考文献",
+    "improvement_count": "改进",
+    "combination_innovation": "结合",
+    "validation_completeness": "检验",
+    "error_accuracy": "误差",
+    "result_reproducibility": "求解",
+    "modeling": "模型",
+    "solving": "求解",
+    "writing": "摘要",
+}
 _THINK_RE = re.compile(r"<think>.*?</think>", flags=re.IGNORECASE | re.DOTALL)
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", flags=re.IGNORECASE | re.DOTALL)
 
@@ -243,10 +259,11 @@ _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", flags=re.IGNORECASE | re.DOTA
 def _build_l2_messages(
     *, text: str, rubric: list[dict[str, object]], flags: list[RiskFlag], max_chars: int
 ) -> list[dict[str, str]]:
-    """L2 结构化深评提示词：把维度键、输出契约与 L1 风险码放进 system，正文放 user。"""
+    """L2 结构化深评提示词：把维度键、权重、指标说明、L1 风险码与输出契约放进 system，正文放 user。"""
     keys = [str(item["key"]) for item in rubric]
-    rubric_desc = "；".join(
-        f'{item["key"]}=「{item.get("label", item["key"])}」权重 {item.get("weight", 0)}'
+    rubric_lines = "\n".join(
+        f"- {item['key']}（{item.get('label', item['key'])}，权重 {item.get('weight', 0)}）："
+        f"{item.get('desc', '')}"
         for item in rubric
     )
     flag_codes = [flag.code.value for flag in flags]
@@ -256,8 +273,9 @@ def _build_l2_messages(
         '输出结构：{"dimensions":[{"code":"维度键","score":0到100的数字,'
         '"evidence":[{"page":不小于1的页码,"quote":"原文中真实存在的连续片段"}]}],'
         '"confidence":0到1的小数,"risk_flags":[{"code":"风险码","detail":"说明"}]}。\n'
-        f"维度键必须且只能是：{keys}（含义：{rubric_desc}）。\n"
+        f"维度键必须且只能是以下 {len(keys)} 个，每个都必须给出维度分：\n{rubric_lines}\n"
         "每个维度至少给出一条 evidence，quote 必须逐字摘抄正文、不得改写或编造；"
+        "只依据论文实际内容打分：有明确证据或数据才给高分，缺少相应内容要给低分。\n"
         f"risk_flags 的 code 只能从 {allowed_flags} 中选，可为空数组。\n"
         "不要输出最终成绩、奖项或申诉意见。"
     )
@@ -390,20 +408,18 @@ class HeuristicProvider:
         keys = [str(item["key"]) for item in rubric]
         features, _ = extract_l1(text)
         structure = min(features.section_count, 8)
-        formula = min(features.formula_count, 12)
         figure = min(features.figure_count, 8)
-        length = min(features.char_count // 500, 20)
         penalty = min(len(flags), 6) * 3
 
-        raw_scores = {
-            "modeling": 58 + structure * 3 + formula * 2 - penalty,
-            "solving": 56 + formula * 3 + figure * 2 - penalty,
-            "writing": 60 + length + structure * 2 - penalty,
-        }
+        # 11 个二级指标按 ai_rubric 的规则启发式折算；旧三项维度保留兼容
+        scores = ai_rubric.heuristic_indicator_scores(text)
+        scores.setdefault("modeling", 58 + structure * 3 - penalty)
+        scores.setdefault("solving", 56 + structure * 2 + figure * 2 - penalty)
+        scores.setdefault("writing", 60 + min(features.char_count // 500, 20) + structure * 2 - penalty)
         dimensions = [
             DimensionScore(
                 code=key,
-                score=float(max(0, min(100, raw_scores.get(key, 60)))),
+                score=float(max(0.0, min(100.0, scores.get(key, 60.0) - penalty))),
                 evidence=[_find_quote(text, _DIM_KEYWORDS.get(key, key))],
             )
             for key in keys
@@ -415,7 +431,7 @@ class HeuristicProvider:
 class OpenAICompatibleProvider:
     """可选 provider：OpenAI 兼容 chat/completions + response_format=json_object。
 
-    返回内容统一走 finalize_pre_assessment；校验失败抛异常，由 assess_version 写 FAILED 降级。
+    返回内容统一走 finalize_pre_assessment；校验失败抛异常，由 assess_version 降级为规则兜底参考分。
     """
 
     def __init__(self, model_id: str, base_url: str, api_key: str, model_name: str) -> None:
@@ -449,7 +465,7 @@ class OllamaProvider:
 
     - 请求带 ``think: false``：qwen3 等混合思考模型默认会先输出大段思考链，L2 只要结论；
     - ``keep_alive`` 让模型权重常驻显存，避免每篇论文都重新冷启动；
-    - 返回内容走 ``finalize_pre_assessment`` 统一后处理，校验失败由 ``assess_version`` 写 FAILED。
+    - 返回内容走 ``finalize_pre_assessment`` 统一后处理，校验失败由 ``assess_version`` 降级为规则兜底参考分。
     """
 
     def __init__(
@@ -635,7 +651,8 @@ async def assess_version(
     if blob is None:
         raise LookupError("文件对象不存在")
 
-    rubric = parse_rubric(competition.rule_profile, RUBRIC_ITEMS)
+    # AI 预评级固定采用课程评级标准（4 个一级指标 / 11 个二级指标），不跟随人工评分细则
+    rubric = ai_rubric.AI_RUBRIC_ITEMS
     thresholds, rule_version = resolve_thresholds(competition)
     prompt_version = settings.ai_prompt_version
     if version.parsed_text:
@@ -740,7 +757,12 @@ async def assess_version(
                 async with _get_ai_semaphore():
                     assessment = await active_provider.assess(text=text, rubric=rubric, flags=flags)
                 _store(assessment, EvaluationLevel.L2)
-                record.level_reason = reason
+                trace = ai_rubric.compute_ai_trace(text)
+                fault = ai_rubric.compute_logic_fault(text)
+                record.level_reason = (
+                    f"{reason}；AI辅助痕迹：{trace['AI辅助程度等级']}({trace['AI辅助痕迹指数A']:.2f})"
+                    f"；逻辑断层：{fault['逻辑断层等级']}({fault['逻辑断层指数D']:.2f})"
+                )
             except (ValidationError, ValueError, httpx.HTTPError, KeyError, TypeError, json.JSONDecodeError) as exc:
                 # 模型失败不写「无 AI 参考」：降级为规则兜底分，并保留失败原因；下次重跑会重试模型
                 record.error_message = f"L2 模型调用失败：{exc}"[:500]
@@ -767,6 +789,108 @@ async def assess_version(
         reason=record.level_reason or reason,
     )
     return record
+
+
+# ───────────────────── 主流程：上传论文即时评级（不落库）─────────────────────
+
+
+def _build_indicators(
+    assessment: PreAssessment, rubric: list[dict[str, object]]
+) -> list[dict[str, object]]:
+    by_code = {d.code: d for d in assessment.dimensions}
+    indicators: list[dict[str, object]] = []
+    for item in rubric:
+        key = str(item["key"])
+        dim = by_code.get(key)
+        indicators.append(
+            {
+                "key": key,
+                "label": str(item.get("label", key)),
+                "group_key": str(item.get("group_key", "")),
+                "group_label": str(item.get("group_label", "")),
+                "weight": float(item.get("weight", 0)),
+                "score": float(dim.score) if dim else 0.0,
+                "evidence": [e.model_dump(mode="json") for e in (dim.evidence if dim else [])],
+            }
+        )
+    return indicators
+
+
+async def quick_assess_text(
+    *, text: str, original_name: str | None = None, parse_note: str | None = None
+) -> dict[str, object]:
+    """上传论文的即时评级（不写数据库）：同一套 11 项二级指标标准，返回分组得分、证据与辅助检测。
+
+    与正式预评级一样保证有分：正文不可提取、模型失败时按 L1 规则兜底给出参考分（低置信度）。
+    """
+    rubric = ai_rubric.AI_RUBRIC_ITEMS
+    features, flags = extract_l1(text, original_name)
+    run_l2, reason = should_run_l2(features, flags, {})
+    model_id = settings.resolved_ai_model_id
+    level = EvaluationLevel.L1.value
+    confidence_cap = 0.35
+    error_message: str | None = None
+    level_reason = reason
+    assessment: PreAssessment | None = None
+
+    if run_l2:
+        try:
+            provider = get_provider()
+            async with _get_ai_semaphore():
+                assessment = await provider.assess(text=text, rubric=rubric, flags=flags)
+            level = EvaluationLevel.L2.value
+            confidence_cap = 1.0
+        except (
+            ValidationError,
+            ValueError,
+            httpx.HTTPError,
+            KeyError,
+            TypeError,
+            json.JSONDecodeError,
+        ) as exc:
+            error_message = f"L2 模型调用失败：{exc}"[:500]
+            level_reason = f"模型调用或输出校验失败，已按 L1 规则兜底给出参考分（非模型结论）：{exc}"
+            confidence_cap = 0.45
+
+    if not text.strip() and parse_note:
+        level_reason = f"{parse_note}；{level_reason}"
+
+    if assessment is None:
+        assessment = await HeuristicProvider(DEFAULT_AI_MODEL_ID).assess(
+            text=text, rubric=rubric, flags=flags
+        )
+        assessment = assessment.model_copy(
+            update={"confidence": round(min(assessment.confidence, confidence_cap), 4)}
+        )
+
+    scores = {d.code: d.score for d in assessment.dimensions}
+    total = compute_total(scores, rubric)
+    group_map = ai_rubric.group_scores(scores)
+    groups = [
+        {
+            "key": str(group["key"]),
+            "label": str(group["label"]),
+            "weight": float(group["weight"]),
+            "score": group_map[str(group["key"])],
+        }
+        for group in ai_rubric.AI_RUBRIC_GROUPS
+    ]
+    return {
+        "model_id": model_id,
+        "evaluation_level": level,
+        "status": AIReviewStatus.SUCCEEDED.value,
+        "total_score": total,
+        "grade": ai_rubric.grade_for_score(total),
+        "confidence": assessment.confidence,
+        "groups": groups,
+        "indicators": _build_indicators(assessment, rubric),
+        "ai_trace": ai_rubric.compute_ai_trace(text),
+        "logic_fault": ai_rubric.compute_logic_fault(text),
+        "risk_flags": [f.model_dump(mode="json") for f in assessment.risk_flags],
+        "features": features.model_dump(),
+        "level_reason": level_reason[:500],
+        "error_message": error_message,
+    }
 
 
 # ───────────────────── 主流程：确定性分流 ─────────────────────

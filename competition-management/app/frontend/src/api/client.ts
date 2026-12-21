@@ -576,6 +576,8 @@ export interface AIReviewOut {
   /** 产出该条预评级的模型标识，如 heuristic-local-v1 / ollama:qwen3:8b */
   model_id: string
   suggested_score: number | null
+  /** 按 4 个一级 / 11 个二级指标标准折算的质量等级 */
+  grade?: string | null
   confidence: number | null
   evaluation_level: 'L1' | 'L2'
   status: 'PENDING' | 'SUCCEEDED' | 'FAILED' | 'SKIPPED'
@@ -605,6 +607,47 @@ export interface AIStatus {
   reachable: boolean
   available_models: string[]
   detail: string | null
+}
+
+/** 上传论文即时评级：4 个一级指标 / 11 个二级指标（按数学建模论文评级标准） */
+export interface AIEvidence {
+  page: number
+  quote: string
+}
+
+export interface AIGroupScore {
+  key: string
+  label: string
+  weight: number
+  score: number
+}
+
+export interface AIIndicatorScore {
+  key: string
+  label: string
+  group_key: string
+  group_label: string
+  weight: number
+  score: number
+  evidence: AIEvidence[]
+}
+
+export interface AIQuickAssessResult {
+  filename: string
+  model_id: string
+  evaluation_level: 'L1' | 'L2'
+  status: string
+  total_score: number
+  grade: string
+  confidence: number
+  groups: AIGroupScore[]
+  indicators: AIIndicatorScore[]
+  ai_trace: Record<string, unknown>
+  logic_fault: Record<string, unknown>
+  risk_flags: RiskFlag[]
+  features: Record<string, unknown>
+  level_reason: string | null
+  error_message: string | null
 }
 
 /** 确定性复审触发记录 */
@@ -1327,6 +1370,12 @@ export const api = {
   // ── AI 预评级（ADVISORY，永不进入成绩）──
   /** 端点0：当前 AI 引擎状态（正在用哪个模型、是否在线） */
   aiStatus: () => request<AIStatus>('/ai/status'),
+  /** 上传单篇论文即时评级（按 4 个一级 / 11 个二级指标标准，不落库） */
+  aiQuickAssess: (file: File) => {
+    const fd = new FormData()
+    fd.append('file', file)
+    return request<AIQuickAssessResult>('/ai/quick-assess', { method: 'POST', body: fd })
+  },
   /** 端点1：触发该赛事全部已提交作品的预评级 */
   aiAssess: (competitionId: string) =>
     request<AssessSummary>(`/competitions/${competitionId}/ai/assess`, { method: 'POST' }),
