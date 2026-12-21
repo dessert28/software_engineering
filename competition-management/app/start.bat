@@ -63,7 +63,8 @@ exit /b 0
 :start_frontend
 cd /d "%FRONTEND%"
 title MMCM - 前端页面 (5173)
-call pnpm dev
+where pnpm >nul 2>nul
+if %errorlevel%==0 (call pnpm dev) else (call npm run dev)
 echo.
 echo  前端已退出。
 pause
