@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   CheckCircleOutlined,
@@ -26,7 +26,7 @@ import {
 } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 
-import { api, type SchoolReviewQueueItem } from '../api/client'
+import { api, type SchoolReviewQueueItem, type SubmittedPaper } from '../api/client'
 import { useAuth } from '../components/AuthContext'
 import CountdownBadge from '../components/CountdownBadge'
 import {
@@ -65,8 +65,18 @@ export default function SchoolReviewPage() {
   const [reviewing, setReviewing] = useState<SchoolReviewQueueItem | null>(null)
   const [comment, setComment] = useState('')
   const [downloadingId, setDownloadingId] = useState<string | null>(null)
+  const [downloadingPaperId, setDownloadingPaperId] = useState<string | null>(null)
+  const [previewPaper, setPreviewPaper] = useState<SubmittedPaper | null>(null)
 
-  const comps = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
+  const comps = useQuery({ queryKey: ['competition-options'], queryFn: api.competitionOptions })
+  useEffect(() => {
+    if (!cid && comps.data?.length) setCid(comps.data[0].id)
+  }, [comps.data, cid])
+  const submittedPapers = useQuery({
+    queryKey: ['submitted-papers', cid],
+    queryFn: () => api.submittedPapers(cid!),
+    enabled: !!cid,
+  })
   const queue = useQuery({
     queryKey: ['school-review-queue', cid ?? 'ALL', statusFilter ?? 'ALL'],
     queryFn: () => api.schoolReviewQueue(cid, statusFilter),
@@ -113,6 +123,90 @@ export default function SchoolReviewPage() {
       setDownloadingId(null)
     }
   }
+
+  const handleDownloadPaper = async (row: SubmittedPaper) => {
+    if (!cid) return
+    setDownloadingPaperId(row.submission_id)
+    try {
+      const { blob, fileName } = await api.downloadSubmittedPaper(cid, row.submission_id)
+      triggerBrowserDownload(blob, `${row.team_name ?? row.paper_code}_${fileName}`)
+    } catch (e) {
+      message.error(e instanceof Error ? e.message : '下载失败')
+    } finally {
+      setDownloadingPaperId(null)
+    }
+  }
+
+  const submittedColumns: ColumnsType<SubmittedPaper> = [
+    {
+      title: '参赛队伍 / 学校',
+      key: 'team',
+      width: 220,
+      render: (_, r) => (
+        <Space direction="vertical" size={2}>
+          <Typography.Text strong>{r.team_name ?? r.paper_code}</Typography.Text>
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            {r.team_school ?? '未填写学校'}
+          </Typography.Text>
+        </Space>
+      ),
+    },
+    {
+      title: '已提交论文',
+      key: 'file',
+      render: (_, r) => (
+        <Space direction="vertical" size={2}>
+          <Space size={6} wrap>
+            {r.version_no != null && <Tag color="blue">v{r.version_no}</Tag>}
+            <Typography.Text>{r.file_name ?? '—'}</Typography.Text>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              ({formatBytes(r.file_size)})
+            </Typography.Text>
+          </Space>
+          <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+            提交时间：{r.submitted_at ? new Date(r.submitted_at).toLocaleString('zh-CN') : '—'}
+          </Typography.Text>
+        </Space>
+      ),
+    },
+    {
+      title: '状态',
+      key: 'status',
+      width: 150,
+      render: (_, r) => (
+        <Space direction="vertical" size={2}>
+          <Tag color="success">{SUBMISSION_LABEL[r.status] ?? r.status}</Tag>
+          <Tag color={SCHOOL_REVIEW_COLOR[r.school_review_status] ?? 'default'}>
+            {SCHOOL_REVIEW_LABEL[r.school_review_status] ?? r.school_review_status}
+          </Tag>
+        </Space>
+      ),
+    },
+    {
+      title: '操作',
+      key: 'actions',
+      width: 190,
+      render: (_, r) => (
+        <Space size={4}>
+          <Button
+            size="small"
+            disabled={!r.content_preview}
+            onClick={() => setPreviewPaper(r)}
+          >
+            查看正文
+          </Button>
+          <Button
+            size="small"
+            icon={<DownloadOutlined />}
+            loading={downloadingPaperId === r.submission_id}
+            onClick={() => void handleDownloadPaper(r)}
+          >
+            下载
+          </Button>
+        </Space>
+      ),
+    },
+  ]
 
   const rows = queue.data ?? []
   const summaryRows = allQueue.data ?? []
@@ -283,7 +377,7 @@ export default function SchoolReviewPage() {
           <Select
             allowClear
             style={{ width: 280 }}
-            placeholder="按赛事筛选"
+            placeholder="选择赛事（2027 起 5 类评级赛事）"
             value={cid}
             onChange={setCid}
             options={(comps.data ?? []).map((c) => ({ value: c.id, label: c.title }))}
@@ -314,6 +408,68 @@ export default function SchoolReviewPage() {
           locale={{ emptyText: <Empty description="暂无学校审核任务" /> }}
         />
       </Card>
+
+      <Card
+        className="mmcm-card"
+        size="small"
+        title={
+          <Space wrap>
+            <span>本赛事学生已提交论文</span>
+            <Tag color="blue">{submittedPapers.data?.length ?? 0} 篇</Tag>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              学生正式提交后在此可见，可查看正文与下载核验
+            </Typography.Text>
+          </Space>
+        }
+        styles={{ body: { padding: 0 } }}
+      >
+        <Table
+          rowKey="submission_id"
+          loading={submittedPapers.isLoading}
+          columns={submittedColumns}
+          dataSource={submittedPapers.data ?? []}
+          pagination={false}
+          locale={{ emptyText: <Empty description="该赛事暂无学生正式提交的论文" /> }}
+        />
+      </Card>
+
+      <Modal
+        title={`论文正文预览 · ${previewPaper?.team_name ?? previewPaper?.paper_code ?? ''}`}
+        open={!!previewPaper}
+        onCancel={() => setPreviewPaper(null)}
+        footer={
+          <Button type="primary" onClick={() => setPreviewPaper(null)}>
+            关闭
+          </Button>
+        }
+        width={760}
+      >
+        {previewPaper && (
+          <Space direction="vertical" size={10} style={{ width: '100%' }}>
+            <Alert
+              type="info"
+              showIcon
+              message={`${previewPaper.file_name ?? ''} · v${previewPaper.version_no ?? '-'} · 正文预览（前 1500 字）`}
+            />
+            <Typography.Paragraph
+              style={{
+                whiteSpace: 'pre-wrap',
+                maxHeight: 420,
+                overflow: 'auto',
+                background: '#f8fafc',
+                border: '1px solid #e2e8f0',
+                borderRadius: 8,
+                padding: 12,
+              }}
+            >
+              {previewPaper.content_preview}
+            </Typography.Paragraph>
+            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+              完整内容请点击「下载」获得原文件；评审专家端仅展示匿名编号与匿名材料。
+            </Typography.Text>
+          </Space>
+        )}
+      </Modal>
 
       <Modal
         title={`学校审核 · ${reviewing?.team_name ?? ''}`}

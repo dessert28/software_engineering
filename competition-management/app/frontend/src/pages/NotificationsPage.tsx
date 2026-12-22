@@ -62,7 +62,7 @@ export default function NotificationsPage() {
   const [deletingId, setDeletingId] = useState<string | null>(null)
   const [detail, setDetail] = useState<{ item: Notification; from: 'mine' | 'all' } | null>(null)
 
-  const comps = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
+  const comps = useQuery({ queryKey: ['competition-options'], queryFn: api.competitionOptions })
   const unread = useQuery({ queryKey: ['unread-count'], queryFn: api.unreadCount })
   const recipients = useQuery({
     queryKey: ['notification-recipients'],

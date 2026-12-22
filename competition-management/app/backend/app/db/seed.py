@@ -31,6 +31,7 @@ from app.models import (
     Competition,
     Enrollment,
     Notification,
+    PaperLibraryEvent,
     ProblemAttachment,
     ProblemSet,
     ReviewTask,
@@ -977,6 +978,166 @@ async def seed_demo_registration_competition(session: AsyncSession) -> bool:
     return True
 
 
+async def seed_event_demo_submissions(session: AsyncSession) -> int:
+    """为最近的论文库评级赛事（2027 年校预赛6月）幂等写入示例学生提交。
+
+    让教师端 / 专家端一打开就有真实可看、可评的已提交论文：
+    3 篇已正式提交（已通过学校审核），1 篇待学校审核（演示教师校审动作）。
+    """
+    event = (
+        await session.execute(
+            select(PaperLibraryEvent).order_by(
+                PaperLibraryEvent.year.asc(), PaperLibraryEvent.sort_order.asc()
+            )
+        )
+    ).scalars().first()
+    if event is None or not event.competition_id:
+        return 0
+    comp = await session.get(Competition, event.competition_id)
+    if comp is None:
+        return 0
+    exists = (
+        await session.execute(
+            select(func.count())
+            .select_from(Submission)
+            .join(Enrollment, Submission.enrollment_id == Enrollment.id)
+            .where(Enrollment.competition_id == comp.id)
+        )
+    ).scalar_one()
+    if int(exists) > 0:
+        return 0
+
+    admin = (
+        await session.execute(select(User).where(User.email == "admin@example.edu"))
+    ).scalar_one_or_none()
+    teacher = (
+        await session.execute(select(User).where(User.email == "teacher@example.edu"))
+    ).scalar_one_or_none()
+    captain = (
+        await session.execute(select(User).where(User.email == "captain@example.edu"))
+    ).scalar_one_or_none()
+    member = (
+        await session.execute(select(User).where(User.email == "member@example.edu"))
+    ).scalar_one_or_none()
+
+    now = datetime.now(UTC)
+    samples: list[dict[str, object]] = [
+        {
+            "team": "校预赛·潮汐调度队",
+            "school": "浙江树人学院",
+            "file": "A题_城市共享单车动态调度优化模型.md",
+            "content": _DEMO_PAPER_1,
+            "submit": True,
+            "owner": captain,
+        },
+        {
+            "team": "校预赛·预测建模队",
+            "school": "浙江树人学院",
+            "file": "A题_共享单车潮汐调度模型.md",
+            "content": _DEMO_PAPER_2,
+            "submit": True,
+            "owner": member,
+        },
+        {
+            "team": "校预赛·综合评价队",
+            "school": "浙江树人学院",
+            "file": "A题_共享单车调度优化.md",
+            "content": _DEMO_PAPER_3,
+            "submit": True,
+            "owner": captain,
+        },
+        {
+            "team": "校预赛·待校审队",
+            "school": "浙江树人学院",
+            "file": "A题_共享单车调度_待校审稿.md",
+            "content": _DEMO_PAPER_1,
+            "submit": False,
+            "owner": captain,
+        },
+    ]
+
+    for index, item in enumerate(samples):
+        team = Team(
+            name=str(item["team"]),
+            school=str(item["school"]),
+            competition_id=comp.id,
+        )
+        session.add(team)
+        await session.flush()
+        owner: User | None = item["owner"] if isinstance(item["owner"], User) else None
+        if owner is not None:
+            session.add(
+                TeamMember(
+                    team_id=team.id,
+                    user_id=owner.id,
+                    role_in_team=(
+                        TeamMemberRole.CAPTAIN.value
+                        if index in (0, 2, 3)
+                        else TeamMemberRole.MEMBER.value
+                    ),
+                )
+            )
+        enrollment = Enrollment(
+            competition_id=comp.id,
+            team_id=team.id,
+            status=EnrollmentStatus.APPROVED.value,
+            review_comment="论文库评级赛事自动通过报名",
+            reviewed_by=admin.id if admin else None,
+            reviewed_at=now - timedelta(days=3),
+        )
+        session.add(enrollment)
+        await session.flush()
+
+        # 末尾附赛事示例标记，避免与旧演示赛论文共用同一 blob 导致原始文件名串用
+        content = str(item["content"]) + f"\n\n<!-- paper-library-event-demo-{index} -->"
+        blob = await _store_demo_blob(
+            session,
+            display_name=str(item["file"]),
+            content=content.encode("utf-8"),
+            mime_type="text/markdown",
+        )
+        submit = bool(item["submit"])
+        submission = Submission(
+            enrollment_id=enrollment.id,
+            status=(
+                SubmissionStatus.SUBMITTED.value if submit else SubmissionStatus.DRAFT.value
+            ),
+            submitted_at=now - timedelta(hours=6) if submit else None,
+            school_review_status=(
+                SchoolReviewStatus.APPROVED.value
+                if submit
+                else SchoolReviewStatus.PENDING.value
+            ),
+            school_review_comment=(
+                "格式规范、已核查无校名与队员信息泄密，准予提交。" if submit else None
+            ),
+            school_reviewed_by=teacher.id if (submit and teacher) else None,
+            school_reviewed_at=now - timedelta(days=1) if submit else None,
+            school_review_requested_at=now - timedelta(days=2),
+        )
+        session.add(submission)
+        await session.flush()
+
+        version = SubmissionVersion(
+            submission_id=submission.id,
+            version_no=1,
+            blob_id=blob.id,
+            note="论文库赛事示例论文",
+            uploaded_by=owner.id if owner else (admin.id if admin else None),
+            parse_status="PARSED",
+            parse_method="text",
+            parsed_text=content,
+        )
+        session.add(version)
+        await session.flush()
+        submission.current_version_id = version.id
+        if not submit:
+            submission.school_reviewed_version_id = version.id
+
+    await session.flush()
+    return len(samples)
+
+
 async def seed_if_empty(session: AsyncSession) -> dict[str, int]:
     created = {"users": 0, "competitions": 0, "rules": 0}
 
@@ -1051,6 +1212,7 @@ async def seed_if_empty(session: AsyncSession) -> dict[str, int]:
     from app.services.paper_library import seed_paper_library_events
 
     created["paper_library_events"] = await seed_paper_library_events(session)
+    created["event_demo_submissions"] = await seed_event_demo_submissions(session)
 
     await session.flush()
     return created

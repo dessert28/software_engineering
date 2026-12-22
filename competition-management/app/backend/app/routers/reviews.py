@@ -27,6 +27,7 @@ from app.core.constants import (
     ReviewTaskStatus,
     Role,
     ScoreAuthority,
+    SubmissionStatus,
 )
 from app.core.deps import PRIVILEGED_REVIEW_ROLES, get_current_user, require_roles
 from app.core.security import hash_password
@@ -47,6 +48,7 @@ from app.schemas import (
     AnonymousMaterial,
     JudgeCreate,
     ReviewProgress,
+    ReviewTaskClaim,
     ReviewTaskCreate,
     ReviewTaskOut,
     ScoreOut,
@@ -228,6 +230,95 @@ async def my_tasks(
     mark_overdue(rows)
     await session.flush()
     return [ReviewTaskOut.model_validate(t) for t in rows]
+
+
+@router.post(
+    "/review-tasks/claim",
+    response_model=ReviewTaskOut,
+    summary="评审专家领取已提交论文的评审任务（可重复调用返回已有任务）",
+)
+async def claim_review_task(
+    payload: ReviewTaskClaim,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(_judge),
+) -> ReviewTaskOut:
+    """评审专家在「本赛事已提交论文」列表中自行领取论文并进入匿名评阅。
+
+    与管理员分配任务同样执行：作品必须已正式提交、赛事未暂停、同校回避、
+    同一专家对同一作品只能有一条任务（唯一约束）。已提交评分的作品返回 409。
+    """
+    comp = await session.get(Competition, payload.competition_id)
+    if comp is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "赛事不存在")
+    ensure_not_paused(comp)
+    if comp.state not in (
+        CompetitionState.SUBMISSION_OPEN.value,
+        CompetitionState.SUBMISSION_CLOSED.value,
+        CompetitionState.REVIEWING.value,
+    ):
+        raise HTTPException(status.HTTP_409_CONFLICT, "当前赛事阶段不可领取评审任务")
+
+    sub = await session.get(Submission, payload.submission_id)
+    if sub is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "提交记录不存在")
+    if sub.status not in (SubmissionStatus.SUBMITTED.value, SubmissionStatus.LOCKED.value):
+        raise HTTPException(status.HTTP_409_CONFLICT, "该论文尚未正式提交，暂不可评阅")
+    enr = await session.get(Enrollment, sub.enrollment_id)
+    if enr is None or enr.competition_id != payload.competition_id:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "该提交不属于此赛事")
+
+    if user.role == Role.JUDGE.value and not user.can_review:
+        raise HTTPException(status.HTTP_409_CONFLICT, "该专家账号已停用，不能接收评审任务")
+
+    team = await session.get(Team, enr.team_id)
+    if (
+        user.role == Role.JUDGE.value
+        and team is not None
+        and user.school
+        and team.school
+        and user.school == team.school
+    ):
+        raise HTTPException(status.HTTP_409_CONFLICT, "回避冲突：专家不能评审本校队伍")
+
+    existing = (
+        await session.execute(
+            select(ReviewTask).where(
+                ReviewTask.submission_id == payload.submission_id,
+                ReviewTask.reviewer_id == user.id,
+            )
+        )
+    ).scalar_one_or_none()
+    if existing is not None:
+        if existing.status == ReviewTaskStatus.SUBMITTED.value:
+            raise HTTPException(status.HTTP_409_CONFLICT, "您已提交该论文评分，不可重复领取")
+        if existing.status == ReviewTaskStatus.REPLACED.value:
+            raise HTTPException(status.HTTP_409_CONFLICT, "该评审任务已被替换")
+        return ReviewTaskOut.model_validate(existing)
+
+    task = ReviewTask(
+        competition_id=payload.competition_id,
+        submission_id=payload.submission_id,
+        reviewer_id=user.id,
+        rubric_id=None,
+        status=ReviewTaskStatus.ASSIGNED.value,
+        material_ref=uuid.uuid4().hex[:12].upper(),
+    )
+    session.add(task)
+    await session.flush()
+    await audit.record(
+        session,
+        action=AuditAction.CREATE,
+        object_type="ReviewTask",
+        object_id=task.id,
+        actor=user,
+        after={
+            "submission_id": payload.submission_id,
+            "reviewer_id": user.id,
+            "via": "self_claim",
+        },
+    )
+    await session.flush()
+    return ReviewTaskOut.model_validate(task)
 
 
 def _anonymous_filename(

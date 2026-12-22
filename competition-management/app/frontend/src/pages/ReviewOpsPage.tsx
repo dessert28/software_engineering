@@ -73,7 +73,7 @@ export default function ReviewOpsPage() {
   const [dimWriting, setDimWriting] = useState<number | null>(null)
   const [recheckComment, setRecheckComment] = useState('')
 
-  const comps = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
+  const comps = useQuery({ queryKey: ['competition-options'], queryFn: api.competitionOptions })
   const judges = useQuery({
     queryKey: ['judges'],
     queryFn: api.judges,

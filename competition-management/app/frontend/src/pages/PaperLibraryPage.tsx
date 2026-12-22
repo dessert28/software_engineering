@@ -277,7 +277,7 @@ export default function PaperLibraryPage() {
         </Typography.Title>
         <Typography.Text type="secondary">
           自 2027 年起按 5 类评级赛事（校预赛6月 / 校决赛6月 / 数模国赛9月 / 数模国赛决赛10月 / 数模美赛1月）分类收录论文；
-          赛事中心的推荐赛事仅负责报名、不参与评级。
+          这些赛事同时是学生 / 教师 / 专家 / 管理员四端统一使用的赛事，学生提交的论文也会在对应赛事下由教师与专家评阅。
         </Typography.Text>
       </div>
 

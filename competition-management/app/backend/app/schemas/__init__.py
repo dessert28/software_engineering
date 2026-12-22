@@ -419,6 +419,37 @@ class AdminSubmissionItem(BaseModel):
     submitted_at: datetime | None = None
 
 
+class SubmittedPaperOut(BaseModel):
+    """教师/管理员/评审专家看到的「已正式提交论文」列表项。
+
+    教师与管理员可见队伍/学校与文件名；评审专家仅见匿名编号，不含队伍身份信息。
+    """
+
+    submission_id: str
+    paper_code: str
+    version_id: str | None = None
+    version_no: int | None = None
+    file_name: str | None = None
+    file_size: int | None = None
+    parse_status: str | None = None
+    submitted_at: datetime | None = None
+    status: SubmissionStatus
+    school_review_status: SchoolReviewStatus
+    team_name: str | None = None
+    team_school: str | None = None
+    content_preview: str | None = None
+    my_task_id: str | None = None
+    my_task_status: str | None = None
+    material_ref: str | None = None
+    can_review: bool = False
+    block_reason: str | None = None
+
+
+class ReviewTaskClaim(BaseModel):
+    competition_id: str
+    submission_id: str
+
+
 class SchoolReviewDecision(BaseModel):
     status: Literal["APPROVED", "REJECTED"]
     comment: str | None = Field(default=None, max_length=1000)

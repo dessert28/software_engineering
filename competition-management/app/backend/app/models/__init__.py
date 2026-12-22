@@ -925,6 +925,10 @@ class PaperLibraryEvent(Base, TimestampMixin):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     month: Mapped[int] = mapped_column(Integer, nullable=False)
     sort_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    # 对应的赛事业务记录：该赛事的报名、提交、校审、评阅都挂在 Competition 上
+    competition_id: Mapped[str | None] = mapped_column(
+        ForeignKey("competitions.id", ondelete="SET NULL"), index=True
+    )
 
     __table_args__ = (
         UniqueConstraint("year", "code", name="uq_paper_library_event_year_code"),

@@ -45,7 +45,7 @@ export default function ExportsPage() {
   }
   const [archiveNote, setArchiveNote] = useState('')
 
-  const comps = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
+  const comps = useQuery({ queryKey: ['competition-options'], queryFn: api.competitionOptions })
   const exports = useQuery({
     queryKey: ['exports', cid],
     queryFn: () => api.exports(cid!),
@@ -60,7 +60,7 @@ export default function ExportsPage() {
   const invalidate = () => {
     void qc.invalidateQueries({ queryKey: ['exports'] })
     void qc.invalidateQueries({ queryKey: ['archives'] })
-    void qc.invalidateQueries({ queryKey: ['competitions'] })
+    void qc.invalidateQueries({ queryKey: ['competition-options'] })
   }
 
   const createExport = useMutation({

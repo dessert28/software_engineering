@@ -54,7 +54,7 @@ export default function MyTeamPage() {
     contact?: string
   }>()
 
-  const comps = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
+  const comps = useQuery({ queryKey: ['competition-options'], queryFn: api.competitionOptions })
   const teams = useQuery({ queryKey: ['my-teams'], queryFn: api.myTeams })
   const enrollments = useQuery({ queryKey: ['enrollments'], queryFn: () => api.enrollments() })
 
@@ -193,6 +193,8 @@ export default function MyTeamPage() {
 
   const compMap = new Map((comps.data ?? []).map((c) => [c.id, c]))
   const enrollMap = new Map((enrollments.data ?? []).map((e) => [e.team_id, e]))
+  // 只展示论文库 5 类评级赛事下的队伍，历史演示赛事不再混入
+  const visibleTeams = (teams.data ?? []).filter((t) => compMap.has(t.competition_id))
 
   return (
     <Space direction="vertical" size={16} style={{ width: '100%' }}>
@@ -217,9 +219,9 @@ export default function MyTeamPage() {
         </Space>
       </Space>
 
-      {teams.data?.length === 0 && <Empty description="你还没有队伍" />}
+      {visibleTeams.length === 0 && <Empty description="你还没有队伍" />}
 
-      {(teams.data ?? []).map((t: Team) => {
+      {visibleTeams.map((t: Team) => {
         const comp = compMap.get(t.competition_id)
         const enrollment = enrollMap.get(t.id)
         const canUpload =
@@ -454,10 +456,12 @@ export default function MyTeamPage() {
         <Form form={createForm} layout="vertical" onFinish={(v) => createTeam.mutate(v)}>
           <Form.Item name="competition_id" label="赛事" rules={[{ required: true, message: '请选择赛事' }]}>
             <Select
+              showSearch
+              optionFilterProp="label"
               options={(comps.data ?? [])
-                .filter((c) => c.state === 'REGISTRATION_OPEN')
+                .filter((c) => c.state === 'REGISTRATION_OPEN' || c.state === 'SUBMISSION_OPEN')
                 .map((c) => ({ value: c.id, label: c.title }))}
-              placeholder="仅显示报名开放中的赛事"
+              placeholder="2027 年起 5 类评级赛事（可按名称搜索）"
             />
           </Form.Item>
           <Form.Item name="name" label="队伍名称" rules={[{ required: true, message: '请输入队伍名称' }]}>

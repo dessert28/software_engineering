@@ -342,8 +342,8 @@ export default function AIPreAssessmentPage() {
           AI 预评级
         </Typography.Title>
         <Typography.Text type="secondary">
-          评级赛事来自论文库（自 2027 年起每年 5 类：浙江树人学院校预赛6月 / 校决赛6月 / 数模国赛9月 / 数模国赛决赛10月 / 数模美赛1月）；
-          赛事中心的推荐赛事仅负责报名，不参与评级。评级标准：逻辑严密性 22% · 方法合理性 24% · 模型创新性 22% · 结果有效性 32%（11 个二级指标）。
+          评级赛事统一为 2027 年起每年 5 类：浙江树人学院校预赛6月 / 校决赛6月 / 数模国赛9月 / 数模国赛决赛10月 / 数模美赛1月；
+          四端（学生 / 教师 / 评审专家 / 管理员）使用同一套赛事选项。评级标准：逻辑严密性 22% · 方法合理性 24% · 模型创新性 22% · 结果有效性 32%（11 个二级指标）。
         </Typography.Text>
       </div>
 
@@ -390,7 +390,7 @@ export default function AIPreAssessmentPage() {
             title="选择评级赛事"
             extra={
               <Typography.Text type="secondary">
-                推荐赛事（赛事中心）只负责报名；此处仅列出参与评级的论文库赛事
+                四端统一：这些赛事同时用于学生报名提交、教师校审、专家评阅与管理员批量评级
               </Typography.Text>
             }
             loading={events.isLoading}

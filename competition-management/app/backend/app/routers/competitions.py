@@ -15,7 +15,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.config import settings
-from app.core.constants import AuditAction, CompetitionState, Role, SubmissionStatus
+from app.core.constants import (
+    AuditAction,
+    CompetitionState,
+    Role,
+    SchoolReviewStatus,
+    SubmissionStatus,
+)
 from app.core.deps import get_current_user, require_roles
 from app.db.session import get_session
 from app.models import (
@@ -23,10 +29,13 @@ from app.models import (
     BlobObject,
     Competition,
     Enrollment,
+    PaperLibraryEvent,
     ProblemAttachment,
     ProblemSet,
+    ReviewTask,
     RuleProfile,
     Submission,
+    SubmissionVersion,
     Team,
     User,
 )
@@ -42,12 +51,13 @@ from app.schemas import (
     ProblemCreate,
     ProblemOut,
     ProblemUpdate,
+    SubmittedPaperOut,
     TransitionOut,
     TransitionRequest,
     validate_competition_times,
     validate_team_size_range,
 )
-from app.services import audit
+from app.services import audit, paper_library
 from app.services.notify import notify_users
 from app.services.rules import (
     PROBLEM_VISIBLE_STATES,
@@ -120,12 +130,22 @@ async def _release_blob_ref(session: AsyncSession, blob_id: str) -> None:
 async def list_competitions(
     state: CompetitionState | None = Query(default=None),
     q: str | None = Query(default=None, max_length=100),
+    event_only: bool = Query(default=False, description="仅返回论文库 5 类评级赛事（2027 起）"),
     limit: int | None = Query(default=None, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
     session: AsyncSession = Depends(get_session),
     user: User = Depends(get_current_user),
 ) -> list[CompetitionOut]:
-    stmt = select(Competition).order_by(Competition.created_at.desc())
+    if event_only:
+        # 确保 2027 起每年的 5 类赛事档案及对应赛事记录已生成
+        await paper_library.ensure_events(session)
+        stmt = (
+            select(Competition)
+            .join(PaperLibraryEvent, PaperLibraryEvent.competition_id == Competition.id)
+            .order_by(PaperLibraryEvent.year.asc(), PaperLibraryEvent.sort_order.asc())
+        )
+    else:
+        stmt = select(Competition).order_by(Competition.created_at.desc())
     if user.role != Role.ADMIN.value:
         stmt = stmt.where(Competition.state != CompetitionState.DRAFT.value)
     if state is not None:
@@ -823,3 +843,162 @@ async def list_competition_submissions(
         )
         for sub, enr, team in rows
     ]
+
+
+# ───────────────────── 已提交论文（教师 / 评审专家 / 管理员查看）─────────────────────
+_staff = require_roles(Role.TEACHER, Role.JUDGE, Role.ADMIN)
+
+
+def _paper_code(submission_id: str) -> str:
+    """匿名作品编号：仅由提交 ID 派生，不含队伍、学校或文件名信息。"""
+    return f"PAPER-{submission_id[:8].upper()}"
+
+
+@router.get(
+    "/{competition_id}/submitted-papers",
+    response_model=list[SubmittedPaperOut],
+    summary="本赛事已提交论文列表（教师/评审专家/管理员）",
+)
+async def list_submitted_papers(
+    competition_id: str,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(_staff),
+) -> list[SubmittedPaperOut]:
+    """列出该赛事下学生队伍「正式提交」的论文。
+
+    - 教师 / 管理员：返回队伍名、学校、文件名与正文预览，可下载核验；
+    - 评审专家：返回匿名编号与评审状态（双盲，不含队伍身份与原始文件名），
+      未领取的可点击领取评审任务后进入匿名打分。
+    """
+    await _get_competition(session, competition_id)
+    stmt = (
+        select(Submission, Enrollment, Team, SubmissionVersion, BlobObject)
+        .join(Enrollment, Submission.enrollment_id == Enrollment.id)
+        .join(Team, Enrollment.team_id == Team.id)
+        .outerjoin(SubmissionVersion, Submission.current_version_id == SubmissionVersion.id)
+        .outerjoin(BlobObject, SubmissionVersion.blob_id == BlobObject.id)
+        .where(
+            Enrollment.competition_id == competition_id,
+            Submission.status.in_(
+                (SubmissionStatus.SUBMITTED.value, SubmissionStatus.LOCKED.value)
+            ),
+        )
+        .order_by(Submission.submitted_at.desc(), Submission.created_at.desc())
+    )
+    rows = (await session.execute(stmt)).all()
+
+    is_judge = user.role == Role.JUDGE.value
+    task_map: dict[str, ReviewTask] = {}
+    if is_judge and rows:
+        submission_ids = [sub.id for sub, _, _, _, _ in rows]
+        tasks = (
+            await session.execute(
+                select(ReviewTask).where(
+                    ReviewTask.reviewer_id == user.id,
+                    ReviewTask.submission_id.in_(submission_ids),
+                )
+            )
+        ).scalars().all()
+        task_map = {t.submission_id: t for t in tasks}
+
+    items: list[SubmittedPaperOut] = []
+    for sub, _enr, team, version, blob in rows:
+        if is_judge:
+            task = task_map.get(sub.id)
+            can_review = False
+            block_reason: str | None = None
+            if task is not None:
+                if task.status == "SUBMITTED":
+                    block_reason = "您已提交该论文评分"
+                elif task.status == "REPLACED":
+                    block_reason = "该评审任务已被替换"
+                else:
+                    can_review = True
+            else:
+                if not user.can_review:
+                    block_reason = "账号已停用，不能接收评审任务"
+                elif user.school and team.school and user.school == team.school:
+                    block_reason = "回避冲突：不能评审本校队伍"
+                else:
+                    can_review = True
+            items.append(
+                SubmittedPaperOut(
+                    submission_id=sub.id,
+                    paper_code=_paper_code(sub.id),
+                    version_id=version.id if version else None,
+                    version_no=version.version_no if version else None,
+                    file_name=None,
+                    file_size=blob.size_bytes if blob else None,
+                    parse_status=version.parse_status if version else None,
+                    submitted_at=sub.submitted_at,
+                    status=SubmissionStatus(sub.status),
+                    school_review_status=SchoolReviewStatus(sub.school_review_status),
+                    team_name=None,
+                    team_school=None,
+                    content_preview=None,
+                    my_task_id=task.id if task else None,
+                    my_task_status=task.status if task else None,
+                    material_ref=task.material_ref if task else None,
+                    can_review=can_review,
+                    block_reason=block_reason,
+                )
+            )
+        else:
+            preview = None
+            if version and version.parsed_text:
+                preview = version.parsed_text[:1500]
+            items.append(
+                SubmittedPaperOut(
+                    submission_id=sub.id,
+                    paper_code=_paper_code(sub.id),
+                    version_id=version.id if version else None,
+                    version_no=version.version_no if version else None,
+                    file_name=blob.original_name if blob else None,
+                    file_size=blob.size_bytes if blob else None,
+                    parse_status=version.parse_status if version else None,
+                    submitted_at=sub.submitted_at,
+                    status=SubmissionStatus(sub.status),
+                    school_review_status=SchoolReviewStatus(sub.school_review_status),
+                    team_name=team.name,
+                    team_school=team.school,
+                    content_preview=preview,
+                    can_review=False,
+                    block_reason=None,
+                )
+            )
+    return items
+
+
+@router.get(
+    "/{competition_id}/submitted-papers/{submission_id}/download",
+    summary="下载本赛事已提交论文（教师/管理员）",
+)
+async def download_submitted_paper(
+    competition_id: str,
+    submission_id: str,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(require_roles(Role.TEACHER, Role.ADMIN)),
+) -> FileResponse:
+    await _get_competition(session, competition_id)
+    sub = await session.get(Submission, submission_id)
+    if sub is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "提交记录不存在")
+    if sub.status not in (SubmissionStatus.SUBMITTED.value, SubmissionStatus.LOCKED.value):
+        raise HTTPException(status.HTTP_409_CONFLICT, "该论文尚未正式提交")
+    enr = await session.get(Enrollment, sub.enrollment_id)
+    if enr is None or enr.competition_id != competition_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "该作品不属于当前赛事")
+    if not sub.current_version_id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "当前提交暂无文件")
+    version = await session.get(SubmissionVersion, sub.current_version_id)
+    blob = await session.get(BlobObject, version.blob_id) if version else None
+    if version is None or blob is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "提交文件不存在")
+    file_path = get_storage().path_of(blob.storage_key)
+    if not file_path.is_file():
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "文件不存在于存储中")
+    return FileResponse(
+        path=file_path,
+        filename=blob.original_name or f"{_paper_code(sub.id)}.bin",
+        media_type=blob.mime_type or "application/octet-stream",
+    )

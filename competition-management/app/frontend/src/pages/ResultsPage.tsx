@@ -17,7 +17,7 @@ const AWARD_COLOR: Record<string, string> = {
 export default function ResultsPage() {
   const { hasRole } = useAuth()
   const [cid, setCid] = useState<string | undefined>()
-  const comps = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
+  const comps = useQuery({ queryKey: ['competition-options'], queryFn: api.competitionOptions })
 
   useEffect(() => {
     if (!cid && comps.data?.length) {

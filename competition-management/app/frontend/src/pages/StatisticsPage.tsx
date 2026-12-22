@@ -35,7 +35,7 @@ export default function StatisticsPage() {
   const canView = isAdmin || isTeacher
   const [cid, setCid] = useState<string>()
 
-  const comps = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
+  const comps = useQuery({ queryKey: ['competition-options'], queryFn: api.competitionOptions })
   const stats = useQuery({
     queryKey: ['statistics', cid],
     queryFn: () => api.competitionStatistics(cid!),

@@ -45,7 +45,7 @@ export default function AppealsPage() {
   const [handlerId, setHandlerId] = useState('')
   const [attachAppeal, setAttachAppeal] = useState<Appeal | null>(null)
 
-  const comps = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
+  const comps = useQuery({ queryKey: ['competition-options'], queryFn: api.competitionOptions })
   const myTeams = useQuery({
     queryKey: ['my-teams'],
     queryFn: api.myTeams,

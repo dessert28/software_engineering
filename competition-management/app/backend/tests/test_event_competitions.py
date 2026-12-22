@@ -1,0 +1,314 @@
+"""论文库 5 类评级赛事接入业务流程测试：学生提交 → 教师校审/查看 → 专家领取匿名评审。"""
+
+from __future__ import annotations
+
+from httpx import AsyncClient
+
+from tests.conftest import login
+
+PAPER = (
+    "# 城市共享单车调度优化\n\n"
+    "一、摘要\n本文建立需求预测与调度优化模型。\n"
+    "二、问题重述\n分析站点潮汐规律。\n"
+    "三、模型建立\n目标函数为 $\\min \\sum_i u_i$。\n"
+    "四、模型求解\n采用遗传算法求解。\n"
+    "五、结论\n模型可降低缺车率。\n"
+).encode("utf-8")
+
+
+async def _create_teacher(client: AsyncClient, admin_headers: dict[str, str]) -> dict[str, str]:
+    resp = await client.post(
+        "/api/users",
+        json={
+            "email": "teacher_event@test.edu",
+            "name": "赛事校审教师",
+            "password": "Passw0rd!",
+            "role": "TEACHER",
+            "school": "浙江树人学院",
+        },
+        headers=admin_headers,
+    )
+    assert resp.status_code in (200, 201), resp.text
+    return await login(client, "teacher_event@test.edu")
+
+
+async def _prepare_submitted_paper(
+    client: AsyncClient, admin_headers: dict[str, str], captain_headers: dict[str, str],
+    teacher_headers: dict[str, str],
+) -> dict[str, str]:
+    events = (
+        await client.get("/api/competitions?event_only=true", headers=admin_headers)
+    ).json()
+    assert len(events) == 25
+    comp = events[0]
+    assert comp["title"] == "2027年浙江树人学院校预赛6月"
+    assert comp["state"] == "SUBMISSION_OPEN"
+
+    team = await client.post(
+        "/api/teams",
+        json={"competition_id": comp["id"], "name": "评级赛事测试队", "school": "浙江树人学院"},
+        headers=captain_headers,
+    )
+    assert team.status_code == 201, team.text
+    team_id = team.json()["id"]
+
+    enr = await client.post(
+        "/api/enrollments",
+        json={"competition_id": comp["id"], "team_id": team_id},
+        headers=captain_headers,
+    )
+    assert enr.status_code == 201, enr.text
+    assert enr.json()["status"] == "APPROVED"  # 论文库评级赛事自动通过报名
+    enr_id = enr.json()["id"]
+
+    sub = await client.post(
+        f"/api/submissions/by-enrollment/{enr_id}", headers=captain_headers
+    )
+    assert sub.status_code == 201, sub.text
+    sub_id = sub.json()["id"]
+
+    ver = await client.post(
+        f"/api/submissions/{sub_id}/versions",
+        files={"file": ("my_paper.md", PAPER, "text/markdown")},
+        headers=captain_headers,
+    )
+    assert ver.status_code == 201, ver.text
+
+    req = await client.post(
+        f"/api/submissions/{sub_id}/request-school-review", headers=captain_headers
+    )
+    assert req.status_code == 200, req.text
+    approved = await client.post(
+        f"/api/submissions/{sub_id}/school-review",
+        json={"status": "APPROVED", "comment": "格式规范，同意提交。"},
+        headers=teacher_headers,
+    )
+    assert approved.status_code == 200, approved.text
+
+    submitted = await client.post(f"/api/submissions/{sub_id}/submit", headers=captain_headers)
+    assert submitted.status_code == 200, submitted.text
+    return {"comp_id": comp["id"], "sub_id": sub_id, "version_id": ver.json()["id"]}
+
+
+async def test_five_event_competitions_are_options_for_all_roles(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    captain_headers: dict[str, str],
+    judge_headers: dict[str, str],
+) -> None:
+    teacher_headers = await _create_teacher(client, admin_headers)
+    for headers in (admin_headers, captain_headers, judge_headers, teacher_headers):
+        resp = await client.get("/api/competitions?event_only=true", headers=headers)
+        assert resp.status_code == 200, resp.text
+        rows = resp.json()
+        assert len(rows) == 25
+        titles_2027 = [c["title"] for c in rows if c["title"].startswith("2027年")]
+        assert titles_2027 == [
+            "2027年浙江树人学院校预赛6月",
+            "2027年浙江树人学院校决赛6月",
+            "2027年数模国赛9月",
+            "2027年数模国赛决赛10月",
+            "2027年数模美赛1月",
+        ]
+        # 全部赛事均可直接用于报名/提交
+        assert all(c["state"] == "SUBMISSION_OPEN" for c in rows)
+    # 普通列表同样包含这些赛事（不影响历史数据与既有测试）
+    all_rows = (await client.get("/api/competitions", headers=admin_headers)).json()
+    assert len(all_rows) == 25
+
+
+async def test_teacher_sees_submitted_paper_and_can_download(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    captain_headers: dict[str, str],
+) -> None:
+    teacher_headers = await _create_teacher(client, admin_headers)
+    data = await _prepare_submitted_paper(
+        client, admin_headers, captain_headers, teacher_headers
+    )
+
+    resp = await client.get(
+        f"/api/competitions/{data['comp_id']}/submitted-papers", headers=teacher_headers
+    )
+    assert resp.status_code == 200, resp.text
+    rows = resp.json()
+    assert len(rows) == 1
+    paper = rows[0]
+    assert paper["submission_id"] == data["sub_id"]
+    assert paper["team_name"] == "评级赛事测试队"
+    assert paper["team_school"] == "浙江树人学院"
+    assert paper["file_name"] == "my_paper.md"
+    assert paper["status"] == "SUBMITTED"
+    assert paper["content_preview"].startswith("# 城市共享单车调度优化")
+
+    dl = await client.get(
+        f"/api/competitions/{data['comp_id']}/submitted-papers/{data['sub_id']}/download",
+        headers=teacher_headers,
+    )
+    assert dl.status_code == 200, dl.text
+    assert dl.content == PAPER
+
+    # 学生不能查看教师/专家列表，也不能下载
+    deny = await client.get(
+        f"/api/competitions/{data['comp_id']}/submitted-papers", headers=captain_headers
+    )
+    assert deny.status_code == 403
+    deny_dl = await client.get(
+        f"/api/competitions/{data['comp_id']}/submitted-papers/{data['sub_id']}/download",
+        headers=captain_headers,
+    )
+    assert deny_dl.status_code == 403
+
+
+async def test_judge_sees_anonymous_pool_claims_and_scores_paper(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    captain_headers: dict[str, str],
+    judge_headers: dict[str, str],
+) -> None:
+    teacher_headers = await _create_teacher(client, admin_headers)
+    data = await _prepare_submitted_paper(
+        client, admin_headers, captain_headers, teacher_headers
+    )
+
+    pool = await client.get(
+        f"/api/competitions/{data['comp_id']}/submitted-papers", headers=judge_headers
+    )
+    assert pool.status_code == 200, pool.text
+    rows = pool.json()
+    assert len(rows) == 1
+    paper = rows[0]
+    # 双盲：专家列表不含队伍名、学校、原始文件名
+    assert paper["team_name"] is None
+    assert paper["team_school"] is None
+    assert paper["file_name"] is None
+    assert paper["paper_code"].startswith("PAPER-")
+    assert paper["can_review"] is True
+    candidate = {
+        "competition_id": data["comp_id"],
+        "submission_id": data["sub_id"],
+    }
+
+    claimed = await client.post(
+        "/api/review-tasks/claim", json=candidate, headers=judge_headers
+    )
+    assert claimed.status_code == 200, claimed.text
+    task = claimed.json()
+    assert task["submission_id"] == data["sub_id"]
+    assert task["competition_id"] == data["comp_id"]
+    assert task["material_ref"]
+
+    # 重复领取幂等返回同一任务
+    again = await client.post(
+        "/api/review-tasks/claim", json=candidate, headers=judge_headers
+    )
+    assert again.status_code == 200, again.text
+    assert again.json()["id"] == task["id"]
+
+    # 列表里出现已领取任务信息
+    after_claim = (
+        await client.get(
+            f"/api/competitions/{data['comp_id']}/submitted-papers", headers=judge_headers
+        )
+    ).json()[0]
+    assert after_claim["my_task_id"] == task["id"]
+    assert after_claim["my_task_status"] == "ASSIGNED"
+    assert after_claim["material_ref"] == task["material_ref"]
+
+    # 领取后可查看/下载匿名材料（不含队伍身份与原始文件名）
+    material = await client.get(
+        f"/api/review-tasks/{task['id']}/material", headers=judge_headers
+    )
+    assert material.status_code == 200, material.text
+    body = material.json()
+    assert body["problem_code"].startswith("作品编号")
+    assert "评级赛事测试队" not in material.text
+    assert "my_paper.md" not in material.text
+
+    scored = await client.post(
+        f"/api/review-tasks/{task['id']}/score",
+        json={
+            "dimension": {"modeling": 86, "solving": 82, "writing": 80},
+            "comment": "模型假设清晰，求解步骤完整，结论可信。",
+        },
+        headers=judge_headers,
+    )
+    assert scored.status_code == 200, scored.text
+
+    final_pool = (
+        await client.get(
+            f"/api/competitions/{data['comp_id']}/submitted-papers", headers=judge_headers
+        )
+    ).json()[0]
+    assert final_pool["team_name"] is None
+    assert final_pool["my_task_status"] == "SUBMITTED"
+    assert final_pool["can_review"] is False
+    assert "已提交" in (final_pool["block_reason"] or "")
+
+    # 已评分后再领取被拒绝
+    denied = await client.post(
+        "/api/review-tasks/claim", json=candidate, headers=judge_headers
+    )
+    assert denied.status_code == 409
+
+    # 同校专家触发回避，不能领取；教师在评审专家池中也不可领取
+    same_school = await login(client, "judge2@test.edu")
+    conflict_pool = (
+        await client.get(
+            f"/api/competitions/{data['comp_id']}/submitted-papers", headers=same_school
+        )
+    ).json()[0]
+    assert conflict_pool["can_review"] is False
+    assert "回避冲突" in (conflict_pool["block_reason"] or "")
+    conflict_claim = await client.post(
+        "/api/review-tasks/claim", json=candidate, headers=same_school
+    )
+    assert conflict_claim.status_code == 409
+    teacher_claim = await client.post(
+        "/api/review-tasks/claim", json=candidate, headers=teacher_headers
+    )
+    assert teacher_claim.status_code == 403
+
+
+async def test_event_demo_seed_provides_submitted_papers(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    captain_headers: dict[str, str],
+) -> None:
+    from app.db.seed import seed_if_empty
+    from app.db.session import SessionLocal
+
+    async with SessionLocal() as session:
+        await seed_if_empty(session)
+        await session.commit()
+        await seed_if_empty(session)  # 幂等
+        await session.commit()
+
+    teacher_headers = await _create_teacher(client, admin_headers)
+    events = (
+        await client.get("/api/competitions?event_only=true", headers=admin_headers)
+    ).json()
+    first = events[0]
+    assert first["title"] == "2027年浙江树人学院校预赛6月"
+    submitted = await client.get(
+        f"/api/competitions/{first['id']}/submitted-papers", headers=teacher_headers
+    )
+    assert submitted.status_code == 200, submitted.text
+    rows = submitted.json()
+    assert len(rows) == 3
+    assert {r["team_name"] for r in rows} == {
+        "校预赛·潮汐调度队",
+        "校预赛·预测建模队",
+        "校预赛·综合评价队",
+    }
+    assert all(r["content_preview"] for r in rows)
+
+    # 教师校审队列里还有 1 篇待学校审核的示例作品
+    queue = await client.get(
+        "/api/submissions/school-review/queue",
+        params={"competition_id": first["id"], "school_review_status": "PENDING"},
+        headers=teacher_headers,
+    )
+    assert queue.status_code == 200, queue.text
+    assert len(queue.json()) == 1
+    assert queue.json()[0]["team_name"] == "校预赛·待校审队"

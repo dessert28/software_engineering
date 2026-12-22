@@ -586,6 +586,20 @@ export default function CompetitionDetailPage() {
           >
             分配评审
           </Button>
+          {['SUBMITTED', 'LOCKED'].includes(row.status) && (
+            <Button
+              type="link"
+              size="small"
+              onClick={() => {
+                void api
+                  .downloadSubmittedPaper(id, row.id)
+                  .then(({ blob, fileName }) => triggerBrowserDownload(blob, fileName))
+                  .catch((e: Error) => message.error(e.message))
+              }}
+            >
+              下载论文
+            </Button>
+          )}
           {!['SUBMITTED', 'LOCKED'].includes(row.status) && (
             <Button
               type="link"

@@ -99,6 +99,27 @@ export interface AdminSubmissionItem {
   submitted_at: string | null
 }
 
+export interface SubmittedPaper {
+  submission_id: string
+  paper_code: string
+  version_id: string | null
+  version_no: number | null
+  file_name: string | null
+  file_size: number | null
+  parse_status: string | null
+  submitted_at: string | null
+  status: string
+  school_review_status: string
+  team_name: string | null
+  team_school: string | null
+  content_preview: string | null
+  my_task_id: string | null
+  my_task_status: string | null
+  material_ref: string | null
+  can_review: boolean
+  block_reason: string | null
+}
+
 export interface TeamMemberRow {
   id: string
   user_id: string
@@ -661,6 +682,7 @@ export interface PaperLibraryEvent {
   title: string
   paper_count: number
   assessed_count: number
+  competition_id?: string | null
 }
 
 export interface PaperLibraryAssessmentSummary {
@@ -973,6 +995,15 @@ export const api = {
     }),
 
   competitions: () => request<Competition[]>('/competitions'),
+  /** 仅 2027 年起 5 类论文库评级赛事（学生/教师/专家/管理员统一比赛选项） */
+  competitionOptions: () => request<Competition[]>('/competitions?event_only=true'),
+  submittedPapers: (cid: string) =>
+    request<SubmittedPaper[]>(`/competitions/${cid}/submitted-papers`),
+  downloadSubmittedPaper: (cid: string, submissionId: string) =>
+    downloadBlob(
+      `/api/competitions/${cid}/submitted-papers/${submissionId}/download`,
+      `${submissionId.slice(0, 8)}.bin`,
+    ),
   competition: (id: string) => request<Competition>(`/competitions/${id}`),
   createCompetition: (body: CompetitionPayload) =>
     request<Competition>('/competitions', { method: 'POST', body: JSON.stringify(body) }),
@@ -1198,6 +1229,11 @@ export const api = {
   }) => request<ReviewTask>('/review-tasks', { method: 'POST', body: JSON.stringify(body) }),
 
   myTasks: () => request<ReviewTask[]>('/review-tasks/mine'),
+  claimReviewTask: (body: { competition_id: string; submission_id: string }) =>
+    request<ReviewTask>('/review-tasks/claim', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   material: (taskId: string) => request<AnonymousMaterial>(`/review-tasks/${taskId}/material`),
   downloadMaterial: (taskId: string) =>
     downloadBlob(`/api/review-tasks/${taskId}/material/download`, `${taskId.slice(0, 8)}.bin`),

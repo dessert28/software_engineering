@@ -30,7 +30,7 @@ from app.schemas import (
     TeamMemberAdd,
     TeamOut,
 )
-from app.services import audit
+from app.services import audit, paper_library
 from app.services.notify import notify_users
 from app.services.rules import ensure_not_paused
 
@@ -67,8 +67,11 @@ async def create_team(
     if comp is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "赛事不存在")
     ensure_not_paused(comp)
-    # 只有报名开放期能建队
-    if comp.state != CompetitionState.REGISTRATION_OPEN.value:
+    # 报名开放期可建队；论文库 5 类评级赛事长期开放报名，提交开放期同样可建队
+    is_event = await paper_library.is_event_competition(session, comp.id)
+    if comp.state != CompetitionState.REGISTRATION_OPEN.value and not (
+        is_event and comp.state == CompetitionState.SUBMISSION_OPEN.value
+    ):
         raise HTTPException(status.HTTP_409_CONFLICT, "当前不在报名开放期")
 
     team = Team(**payload.model_dump())
@@ -157,7 +160,10 @@ async def join_team(
     comp = await session.get(Competition, team.competition_id)
     assert comp is not None
     ensure_not_paused(comp)
-    if comp.state != CompetitionState.REGISTRATION_OPEN.value:
+    is_event = await paper_library.is_event_competition(session, comp.id)
+    if comp.state != CompetitionState.REGISTRATION_OPEN.value and not (
+        is_event and comp.state == CompetitionState.SUBMISSION_OPEN.value
+    ):
         raise HTTPException(status.HTTP_409_CONFLICT, "当前不在报名开放期，无法通过邀请码加入队伍")
     if any(m.user_id == user.id for m in team.members):
         raise HTTPException(status.HTTP_409_CONFLICT, "该用户已在队伍中")
@@ -516,7 +522,10 @@ async def create_enrollment(
     if comp is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "赛事不存在")
     ensure_not_paused(comp)
-    if comp.state != CompetitionState.REGISTRATION_OPEN.value:
+    is_event = await paper_library.is_event_competition(session, comp.id)
+    if comp.state != CompetitionState.REGISTRATION_OPEN.value and not (
+        is_event and comp.state == CompetitionState.SUBMISSION_OPEN.value
+    ):
         raise HTTPException(status.HTTP_409_CONFLICT, "当前不在报名开放期")
 
     team = await _load_team(session, payload.team_id)
@@ -538,7 +547,11 @@ async def create_enrollment(
     enr = Enrollment(
         competition_id=payload.competition_id,
         team_id=payload.team_id,
-        status=EnrollmentStatus.PENDING.value,
+        status=(
+            EnrollmentStatus.APPROVED.value if is_event else EnrollmentStatus.PENDING.value
+        ),
+        review_comment="论文库评级赛事自动通过报名" if is_event else None,
+        reviewed_at=datetime.now(UTC) if is_event else None,
     )
     session.add(enr)
     try:

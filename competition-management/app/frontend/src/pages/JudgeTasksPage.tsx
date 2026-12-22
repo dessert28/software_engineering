@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   CheckCircleOutlined,
@@ -22,6 +22,7 @@ import {
   Modal,
   Progress,
   Row,
+  Select,
   Slider,
   Space,
   Statistic,
@@ -30,12 +31,44 @@ import {
   Typography,
 } from 'antd'
 
-import { api, type ReviewTask } from '../api/client'
+import { api, type ReviewTask, type SubmittedPaper } from '../api/client'
 import { AI_RISK_STATUS_LABEL, RISK_FLAG_CODE_LABEL, TASK_LABEL, formatBytes } from '../lib/labels'
 
 export default function JudgeTasksPage() {
+  const { message } = App.useApp()
+  const qc = useQueryClient()
   const [active, setActive] = useState<ReviewTask | null>(null)
+  const [cid, setCid] = useState<string | undefined>()
+  const [claimingId, setClaimingId] = useState<string | null>(null)
   const tasks = useQuery({ queryKey: ['my-tasks'], queryFn: api.myTasks })
+
+  const comps = useQuery({
+    queryKey: ['competition-options'],
+    queryFn: api.competitionOptions,
+  })
+  useEffect(() => {
+    if (!cid && comps.data?.length) setCid(comps.data[0].id)
+  }, [comps.data, cid])
+
+  const pool = useQuery({
+    queryKey: ['judge-paper-pool', cid],
+    queryFn: () => api.submittedPapers(cid!),
+    enabled: !!cid,
+  })
+
+  const claim = useMutation({
+    mutationFn: (paper: SubmittedPaper) =>
+      api.claimReviewTask({ competition_id: cid!, submission_id: paper.submission_id }),
+    onSuccess: (task) => {
+      setClaimingId(null)
+      void qc.invalidateQueries({ queryKey: ['judge-paper-pool', cid] })
+      setActive(task)
+    },
+    onError: (e: Error) => {
+      setClaimingId(null)
+      message.error(e.message)
+    },
+  })
 
   const pending = (tasks.data ?? []).filter((t) => t.status !== 'SUBMITTED' && t.status !== 'REPLACED')
   const done = (tasks.data ?? []).filter((t) => t.status === 'SUBMITTED')
@@ -91,6 +124,92 @@ export default function JudgeTasksPage() {
           </Card>
         </Col>
       </Row>
+
+      <Card className="mmcm-card" size="small" title="赛事 · 学生已提交论文（匿名评审池）">
+        <Space wrap size={12} style={{ width: '100%' }}>
+          <Select
+            style={{ width: 320 }}
+            value={cid}
+            onChange={(v) => setCid(v)}
+            placeholder="选择 2027 起 5 类评级赛事"
+            showSearch
+            optionFilterProp="label"
+            options={(comps.data ?? []).map((c) => ({ value: c.id, label: c.title }))}
+          />
+          <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+            学生正式提交的论文会出现在这里（已隐藏队伍、学校与原始文件名）；领取后进入匿名打分，评分提交即留档。
+          </Typography.Text>
+        </Space>
+        <List
+          style={{ marginTop: 12 }}
+          loading={pool.isLoading}
+          dataSource={pool.data ?? []}
+          locale={{ emptyText: <Empty description="该赛事暂无学生提交的论文" /> }}
+          renderItem={(r) => {
+            const scored = r.my_task_status === 'SUBMITTED'
+            const claimedTask =
+              !!r.my_task_id && r.my_task_status !== 'SUBMITTED' && r.my_task_status !== 'REPLACED'
+            return (
+              <List.Item
+                actions={
+                  scored
+                    ? [<Typography.Text key="done" type="secondary">已评分留档</Typography.Text>]
+                    : [
+                        <Button
+                          key="claim"
+                          type={claimedTask ? 'default' : 'primary'}
+                          size="small"
+                          disabled={!claimedTask && !r.can_review}
+                          loading={claimingId === r.submission_id && claim.isPending}
+                          onClick={() => {
+                            setClaimingId(r.submission_id)
+                            claim.mutate(r)
+                          }}
+                        >
+                          {claimedTask ? '继续评审' : '领取并评审'}
+                        </Button>,
+                      ]
+                }
+              >
+                <List.Item.Meta
+                  title={
+                    <Space wrap size={8}>
+                      <Tag color="geekblue" className="mmcm-mono">
+                        {r.paper_code}
+                      </Tag>
+                      {r.version_no != null && <Tag>v{r.version_no}</Tag>}
+                      {scored ? (
+                        <Tag color="success">已完成评分</Tag>
+                      ) : claimedTask ? (
+                        <Tag color="processing">已领取 · {TASK_LABEL[r.my_task_status ?? ''] ?? r.my_task_status}</Tag>
+                      ) : r.can_review ? (
+                        <Tag color="blue">可评审</Tag>
+                      ) : (
+                        <Tag color="warning">不可评阅</Tag>
+                      )}
+                    </Space>
+                  }
+                  description={
+                    <Space wrap size={12}>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        匿名材料大小：{formatBytes(r.file_size)} · 版本 v{r.version_no ?? '-'}
+                      </Typography.Text>
+                      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+                        提交时间：{r.submitted_at ? new Date(r.submitted_at).toLocaleString('zh-CN') : '—'}
+                      </Typography.Text>
+                      {r.block_reason && (
+                        <Typography.Text type="warning" style={{ fontSize: 12 }}>
+                          {r.block_reason}
+                        </Typography.Text>
+                      )}
+                    </Space>
+                  }
+                />
+              </List.Item>
+            )
+          }}
+        />
+      </Card>
 
       <Card className="mmcm-card" title="待评阅匿名作品" size="small">
         <List
@@ -232,6 +351,7 @@ function ScoreModal({ task, onClose }: { task: ReviewTask | null; onClose: () =>
     onSuccess: (r) => {
       message.success(`评分已提交，加权总分 ${r.total_score}`)
       qc.invalidateQueries({ queryKey: ['my-tasks'] })
+      qc.invalidateQueries({ queryKey: ['judge-paper-pool'] })
       onClose()
     },
     onError: (e: Error) => message.error(e.message),

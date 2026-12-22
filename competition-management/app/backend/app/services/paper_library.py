@@ -10,18 +10,25 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.constants import AIReviewStatus, EvaluationLevel, ScoreAuthority
+from app.core.constants import (
+    AIReviewStatus,
+    CompetitionState,
+    EvaluationLevel,
+    ScoreAuthority,
+)
 from app.models import (
+    Competition,
     PaperLibraryAssessment,
     PaperLibraryEvent,
     PaperLibraryPaper,
+    RuleProfile,
     User,
 )
 from app.services import ai, audit
@@ -41,8 +48,20 @@ def event_title(event: PaperLibraryEvent) -> str:
     return f"{event.year}年{event.name}"
 
 
+_ORGANIZERS = {
+    "school_prelim_june": "浙江树人学院",
+    "school_final_june": "浙江树人学院",
+    "national_sep": "全国大学生数学建模竞赛组委会",
+    "national_final_oct": "全国大学生数学建模竞赛组委会",
+    "mcm_jan": "美国大学生数学建模竞赛组委会",
+}
+
+
 async def seed_paper_library_events(session: AsyncSession) -> int:
-    """幂等生成 2027–2031 年（可配置）每年 5 类赛事档案，返回新增数量。"""
+    """幂等生成 2027–2031 年（可配置）每年 5 类赛事档案，并补齐对应赛事业务记录。
+
+    返回新增的论文库赛事数（不含赛事业务记录）。
+    """
     start = int(settings.paper_library_start_year)
     end = max(start, int(settings.paper_library_end_year))
     existing_rows = (
@@ -67,7 +86,95 @@ async def seed_paper_library_events(session: AsyncSession) -> int:
             created += 1
     if created:
         await session.flush()
+    await ensure_event_competitions(session)
     return created
+
+
+async def ensure_event_competitions(session: AsyncSession) -> None:
+    """为每个论文库赛事补齐对应的 Competition（报名/提交/校审/评阅都挂在赛事上）。
+
+    幂等：按 title 复用已有赛事或复用已关联的 competition_id。5 类赛事均为
+    SUBMISSION_OPEN + require_school_review，学生可建队提交、教师校审、专家评阅。
+    """
+    events = list(
+        (
+            await session.execute(
+                select(PaperLibraryEvent).order_by(
+                    PaperLibraryEvent.year, PaperLibraryEvent.sort_order
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    if not events:
+        return
+    comp_ids = [e.competition_id for e in events if e.competition_id]
+    alive_ids: set[str] = set()
+    if comp_ids:
+        alive_ids = set(
+            (
+                await session.execute(select(Competition.id).where(Competition.id.in_(comp_ids)))
+            )
+            .scalars()
+            .all()
+        )
+    if all(e.competition_id in alive_ids for e in events):
+        return
+
+    rule_id = (
+        await session.execute(select(RuleProfile.id).order_by(RuleProfile.created_at))
+    ).scalars().first()
+    admin_id = (
+        await session.execute(select(User.id).where(User.email == "admin@example.edu"))
+    ).scalar_one_or_none()
+    now = datetime.now(UTC)
+    changed = False
+    for event in events:
+        if event.competition_id in alive_ids:
+            continue
+        title = event_title(event)
+        comp = (
+            await session.execute(select(Competition).where(Competition.title == title))
+        ).scalars().first()
+        if comp is None:
+            comp = Competition(
+                title=title,
+                edition=f"{event.year} 年",
+                organizer=_ORGANIZERS.get(event.code, "数学建模竞赛组委会"),
+                description=(
+                    f"{event.year} 年{event.name}：论文库评级赛事。学生以队伍为单位报名并提交论文，"
+                    "教师完成提交前校审，评审专家双盲评阅，管理员可在论文库中统一做 AI 评级。"
+                ),
+                state=CompetitionState.SUBMISSION_OPEN.value,
+                min_team_size=1,
+                max_team_size=3,
+                require_school_review=True,
+                registration_opens_at=now - timedelta(days=365),
+                registration_closes_at=now + timedelta(days=365),
+                submission_opens_at=now - timedelta(days=365),
+                submission_closes_at=now + timedelta(days=365),
+                review_closes_at=now + timedelta(days=400),
+                rule_profile_id=rule_id,
+                created_by=admin_id,
+            )
+            session.add(comp)
+            await session.flush()
+        event.competition_id = comp.id
+        alive_ids.add(comp.id)
+        changed = True
+    if changed:
+        await session.flush()
+
+
+async def is_event_competition(session: AsyncSession, competition_id: str) -> bool:
+    """该赛事是否属于论文库 5 类评级赛事（自 2027 年每年一场）。"""
+    row = (
+        await session.execute(
+            select(PaperLibraryEvent.id).where(PaperLibraryEvent.competition_id == competition_id)
+        )
+    ).first()
+    return row is not None
 
 
 async def ensure_events(session: AsyncSession) -> list[PaperLibraryEvent]:

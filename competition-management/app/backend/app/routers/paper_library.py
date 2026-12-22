@@ -51,6 +51,8 @@ class LibraryEventOut(BaseModel):
     title: str
     paper_count: int
     assessed_count: int
+    # 对应的业务赛事 id（学生报名/提交、教师校审、专家评阅都在该赛事下进行）
+    competition_id: str | None = None
 
 
 class GroupScoreOut(BaseModel):
@@ -268,6 +270,7 @@ async def list_library_events(
             title=paper_library.event_title(event),
             paper_count=paper_counts.get(event.id, 0),
             assessed_count=assessed_counts.get(event.id, 0),
+            competition_id=event.competition_id,
         )
         for event in events
     ]

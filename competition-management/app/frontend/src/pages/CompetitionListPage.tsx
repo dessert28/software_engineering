@@ -4,7 +4,6 @@ import { Link } from 'react-router-dom'
 import {
   AppstoreOutlined,
   ArrowRightOutlined,
-  PlusOutlined,
   SafetyCertificateOutlined,
   TableOutlined,
   TeamOutlined,
@@ -74,7 +73,7 @@ export default function CompetitionListPage() {
   const [viewMode, setViewMode] = useState<'cards' | 'table'>('cards')
   const [form] = Form.useForm<CompetitionFormValues>()
 
-  const { data, isLoading } = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
+  const { data, isLoading } = useQuery({ queryKey: ['competition-options'], queryFn: api.competitionOptions })
   const ruleProfiles = useQuery({
     queryKey: ['rule-profiles'],
     queryFn: api.ruleProfiles,
@@ -105,7 +104,7 @@ export default function CompetitionListPage() {
       message.success('赛事已创建')
       setCreateOpen(false)
       form.resetFields()
-      void qc.invalidateQueries({ queryKey: ['competitions'] })
+      void qc.invalidateQueries({ queryKey: ['competition-options'] })
     },
     onError: (e: Error) => message.error(e.message),
   })
@@ -116,7 +115,7 @@ export default function CompetitionListPage() {
       message.success(
         rows.length ? `已自动推进 ${rows.length} 个状态节点` : '当前没有到期需要推进的赛事',
       )
-      void qc.invalidateQueries({ queryKey: ['competitions'] })
+      void qc.invalidateQueries({ queryKey: ['competition-options'] })
     },
     onError: (e: Error) => message.error(e.message),
   })
@@ -125,7 +124,7 @@ export default function CompetitionListPage() {
     mutationFn: (id: string) => api.deleteCompetition(id),
     onSuccess: () => {
       message.success('赛事已删除')
-      void qc.invalidateQueries({ queryKey: ['competitions'] })
+      void qc.invalidateQueries({ queryKey: ['competition-options'] })
     },
     onError: (e: Error) => message.error(e.message),
   })
@@ -289,17 +288,14 @@ export default function CompetitionListPage() {
           />
           <Typography.Text type="secondary" style={{ fontSize: 13 }}>
             {isAdmin
-              ? '管理员可创建赛事、配置学校审核开关并推进 12 态生命周期。'
-              : '点击进入赛事查看公告与赛题；校审与作品提交在「我的队伍」或赛事详情内完成。'}
+              ? '2027 年起 5 类评级赛事（校预赛 / 校决赛 / 数模国赛 / 国赛决赛 / 数模美赛）；可在「论文库与批量评级」按赛事管理论文。'
+              : '2027 年起 5 类评级赛事；点击进入赛事查看公告与赛题，校审与作品提交在「我的队伍」或赛事详情内完成。'}
           </Typography.Text>
         </Space>
         {isAdmin && (
           <Space>
             <Button loading={autoAdvance.isPending} onClick={() => autoAdvance.mutate()}>
               自动推进到期赛事
-            </Button>
-            <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>
-              新建赛事
             </Button>
           </Space>
         )}

@@ -49,7 +49,7 @@ export default function CollaborationPage() {
   const [editStatus, setEditStatus] = useState('OPEN')
   const [editNote, setEditNote] = useState('')
 
-  const comps = useQuery({ queryKey: ['competitions'], queryFn: api.competitions })
+  const comps = useQuery({ queryKey: ['competition-options'], queryFn: api.competitionOptions })
   const teams = useQuery({ queryKey: ['my-teams'], queryFn: api.myTeams })
   const notes = useQuery({
     queryKey: ['team-notes', teamId],
