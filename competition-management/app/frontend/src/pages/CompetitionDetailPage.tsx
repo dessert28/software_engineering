@@ -731,9 +731,18 @@ export default function CompetitionDetailPage() {
             <Descriptions.Item label="队伍规模">
               {c.min_team_size}–{c.max_team_size} 人
             </Descriptions.Item>
-            <Descriptions.Item label="报名窗口">
+            <Descriptions.Item label="报名时间">
               {c.registration_opens_at
-                ? `${new Date(c.registration_opens_at).toLocaleDateString('zh-CN')} 起`
+                ? `${new Date(c.registration_opens_at).toLocaleDateString('zh-CN')} 至 ${
+                    c.registration_closes_at
+                      ? new Date(c.registration_closes_at).toLocaleDateString('zh-CN')
+                      : '—'
+                  }`
+                : '未设置'}
+            </Descriptions.Item>
+            <Descriptions.Item label="开赛 / 提交开始">
+              {c.submission_opens_at
+                ? new Date(c.submission_opens_at).toLocaleString('zh-CN')
                 : '未设置'}
             </Descriptions.Item>
             <Descriptions.Item label="提交截止">

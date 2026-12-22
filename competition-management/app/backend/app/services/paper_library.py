@@ -90,6 +90,38 @@ async def seed_paper_library_events(session: AsyncSession) -> int:
     return created
 
 
+def _shift_month(year: int, month: int, delta: int) -> tuple[int, int]:
+    total = year * 12 + (month - 1) + delta
+    return total // 12, total % 12 + 1
+
+
+def event_schedule(year: int, month: int) -> dict[str, datetime]:
+    """按赛事年月推导真实时间节点（UTC）：
+
+    - 比赛开始：赛事月份的 1 日 08:00，持续 72 小时；
+    - 报名开始：比赛开始前 2 个月（同月同日 00:00）；
+    - 报名截止：比赛开始前一天 23:59:59；
+    - 评审截止：提交截止后 14 天；成绩发布：评审截止后 7 天；申诉窗口 7 天。
+    """
+    start = datetime(year, month, 1, 8, 0, 0, tzinfo=UTC)
+    ry, rm = _shift_month(year, month, -2)
+    reg_open = datetime(ry, rm, 1, 0, 0, 0, tzinfo=UTC)
+    reg_close = datetime(year, month, 1, 0, 0, 0, tzinfo=UTC) - timedelta(seconds=1)
+    sub_close = start + timedelta(hours=72)
+    review_close = sub_close + timedelta(days=14)
+    result_at = review_close + timedelta(days=7)
+    return {
+        "registration_opens_at": reg_open,
+        "registration_closes_at": reg_close,
+        "submission_opens_at": start,
+        "submission_closes_at": sub_close,
+        "review_closes_at": review_close,
+        "result_publishes_at": result_at,
+        "appeal_opens_at": result_at,
+        "appeal_closes_at": result_at + timedelta(days=7),
+    }
+
+
 async def ensure_event_competitions(session: AsyncSession) -> None:
     """为每个论文库赛事补齐对应的 Competition（报名/提交/校审/评阅都挂在赛事上）。
 
@@ -119,24 +151,23 @@ async def ensure_event_competitions(session: AsyncSession) -> None:
             .scalars()
             .all()
         )
-    if all(e.competition_id in alive_ids for e in events):
-        return
-
     rule_id = (
         await session.execute(select(RuleProfile.id).order_by(RuleProfile.created_at))
     ).scalars().first()
     admin_id = (
         await session.execute(select(User.id).where(User.email == "admin@example.edu"))
     ).scalar_one_or_none()
-    now = datetime.now(UTC)
     changed = False
     for event in events:
-        if event.competition_id in alive_ids:
-            continue
         title = event_title(event)
-        comp = (
-            await session.execute(select(Competition).where(Competition.title == title))
-        ).scalars().first()
+        sched = event_schedule(event.year, event.month)
+        comp: Competition | None = None
+        if event.competition_id in alive_ids:
+            comp = await session.get(Competition, event.competition_id)
+        if comp is None:
+            comp = (
+                await session.execute(select(Competition).where(Competition.title == title))
+            ).scalars().first()
         if comp is None:
             comp = Competition(
                 title=title,
@@ -150,19 +181,27 @@ async def ensure_event_competitions(session: AsyncSession) -> None:
                 min_team_size=1,
                 max_team_size=3,
                 require_school_review=True,
-                registration_opens_at=now - timedelta(days=365),
-                registration_closes_at=now + timedelta(days=365),
-                submission_opens_at=now - timedelta(days=365),
-                submission_closes_at=now + timedelta(days=365),
-                review_closes_at=now + timedelta(days=400),
                 rule_profile_id=rule_id,
                 created_by=admin_id,
+                **sched,
             )
             session.add(comp)
             await session.flush()
-        event.competition_id = comp.id
-        alive_ids.add(comp.id)
-        changed = True
+            changed = True
+        else:
+            # 已存在的赛事按“比赛月开始、报名提前 2 个月、报名截止比赛前一天”的规则校准时间节点
+            # SQLite 读回的时间无时区信息，统一去掉 tzinfo 再比较，避免每次读取都触发 UPDATE
+            for field, value in sched.items():
+                current = getattr(comp, field)
+                cur_naive = current.replace(tzinfo=None) if current and current.tzinfo else current
+                target_naive = value.replace(tzinfo=None) if value.tzinfo else value
+                if cur_naive != target_naive:
+                    setattr(comp, field, value)
+                    changed = True
+        if event.competition_id != comp.id:
+            event.competition_id = comp.id
+            alive_ids.add(comp.id)
+            changed = True
     if changed:
         await session.flush()
 

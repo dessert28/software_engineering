@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+
 from httpx import AsyncClient
 
 from tests.conftest import login
@@ -43,6 +45,21 @@ async def _prepare_submitted_paper(
     comp = events[0]
     assert comp["title"] == "2027年浙江树人学院校预赛6月"
     assert comp["state"] == "SUBMISSION_OPEN"
+
+    # 赛事真实日历日期按当月开赛：报名提前 2 个月、报名截止比赛前一天、提交 72h。
+    # 当前真实时间距 2027 年 6 月开赛尚早，测试里把该赛事临时调成“竞赛进行中”再走提交链路。
+    from app.db.session import SessionLocal
+    from app.models import Competition
+
+    async with SessionLocal() as session:
+        row = await session.get(Competition, comp["id"])
+        assert row is not None
+        now = datetime.now(UTC)
+        row.registration_opens_at = now - timedelta(days=30)
+        row.registration_closes_at = now + timedelta(days=30)
+        row.submission_opens_at = now - timedelta(days=1)
+        row.submission_closes_at = now + timedelta(days=3)
+        await session.commit()
 
     team = await client.post(
         "/api/teams",
@@ -112,6 +129,23 @@ async def test_five_event_competitions_are_options_for_all_roles(
         ]
         # 全部赛事均可直接用于报名/提交
         assert all(c["state"] == "SUBMISSION_OPEN" for c in rows)
+
+        if headers is admin_headers:
+            by_title = {c["title"]: c for c in rows}
+            # 6 月赛事：4 月 1 日报名开始，5 月 31 日截止，6 月 1 日开赛，提交窗口 72 小时
+            june = by_title["2027年浙江树人学院校预赛6月"]
+            assert june["registration_opens_at"].startswith("2027-04-01T00:00:00")
+            assert june["registration_closes_at"].startswith("2027-05-31T23:59:59")
+            assert june["submission_opens_at"].startswith("2027-06-01T08:00:00")
+            assert june["submission_closes_at"].startswith("2027-06-04T08:00:00")
+            # 9 月国赛：7 月 1 日报名开始，8 月 31 日截止
+            sep = by_title["2027年数模国赛9月"]
+            assert sep["registration_opens_at"].startswith("2027-07-01T00:00:00")
+            assert sep["registration_closes_at"].startswith("2027-08-31T23:59:59")
+            # 次年 1 月美赛：上一年 11 月 1 日报名开始，12 月 31 日截止
+            jan = by_title["2027年数模美赛1月"]
+            assert jan["registration_opens_at"].startswith("2026-11-01T00:00:00")
+            assert jan["registration_closes_at"].startswith("2026-12-31T23:59:59")
     # 普通列表同样包含这些赛事（不影响历史数据与既有测试）
     all_rows = (await client.get("/api/competitions", headers=admin_headers)).json()
     assert len(all_rows) == 25
