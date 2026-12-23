@@ -74,7 +74,11 @@ async def create_team(
     ):
         raise HTTPException(status.HTTP_409_CONFLICT, "当前不在报名开放期")
 
-    team = Team(**payload.model_dump())
+    data = payload.model_dump()
+    if not (data.get("school") or "").strip():
+        # 未填写所属学校时沿用建队学生账号的学校，避免队伍无学校导致同校教师校审队列/通知匹配不到
+        data["school"] = user.school
+    team = Team(**data)
     session.add(team)
     try:
         await session.flush()

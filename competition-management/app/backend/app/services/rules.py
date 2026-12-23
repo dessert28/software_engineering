@@ -80,19 +80,18 @@ def ensure_not_paused(competition: Competition) -> None:
 
 
 def is_submission_open(competition: Competition, now: datetime | None = None) -> bool:
-    """提交窗口是否开放：RUNNING / SUBMISSION_OPEN 阶段，且在截止时间前，未被暂停。"""
+    """提交窗口是否开放：RUNNING / SUBMISSION_OPEN 阶段，且在截止时间前，未被暂停。
+
+    赛事进入 SUBMISSION_OPEN 阶段即视为可上传/送校审/正式提交，只校验截止时间；
+    submission_opens_at / registration_* 仅作赛程展示（各赛事按真实月份排期，
+    在开赛前需要提前送审或演示时不应被未来时间锁死）。截止后一律不可再提交。
+    """
     now = now or datetime.now(UTC)
     if getattr(competition, "is_paused", False):
         return False
     if competition.state not in UPLOADABLE_STATES:
         return False
     if competition.submission_closes_at and now > _aware(competition.submission_closes_at):
-        return False
-    if (
-        competition.state == CompetitionState.SUBMISSION_OPEN.value
-        and competition.submission_opens_at
-        and now < _aware(competition.submission_opens_at)
-    ):
         return False
     return True
 

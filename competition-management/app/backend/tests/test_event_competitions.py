@@ -551,3 +551,132 @@ async def test_expert_pool_gated_by_teacher_school_approval(
     assert len(teacher_rows) == 1
     assert teacher_rows[0]["status"] == "SUBMITTED"
     assert teacher_rows[0]["school_review_status"] == "APPROVED"
+
+
+async def test_future_schedule_allows_early_review_submit_and_team_school_default(
+    client: AsyncClient,
+    admin_headers: dict[str, str],
+    captain_headers: dict[str, str],
+    judge_headers: dict[str, str],
+) -> None:
+    """赛程显示未来的开赛/提交时间时，SUBMISSION_OPEN 阶段仍可提前送审与正式提交。
+
+    同时验证：学生建队未填学校时默认继承账号学校，同校教师能在学校审核队列看到并审核；
+    教师审核通过 + 学生正式提交后，专家匿名评审池才出现该作品。
+    """
+    now = datetime.now(UTC)
+    created = await client.post(
+        "/api/competitions",
+        json={
+            "title": "未来赛程提前送审测试赛",
+            "edition": "2026 测试",
+            "min_team_size": 1,
+            "max_team_size": 3,
+            "registration_opens_at": (now - timedelta(days=1)).isoformat(),
+            "registration_closes_at": (now + timedelta(days=1)).isoformat(),
+            "submission_opens_at": (now + timedelta(days=7)).isoformat(),
+            "submission_closes_at": (now + timedelta(days=14)).isoformat(),
+            "require_school_review": True,
+        },
+        headers=admin_headers,
+    )
+    assert created.status_code == 201, created.text
+    comp_id = created.json()["id"]
+
+    def _transition(target: str):
+        return client.post(
+            f"/api/competitions/{comp_id}/transition",
+            json={"target": target},
+            headers=admin_headers,
+        )
+
+    assert (await _transition("REGISTRATION_OPEN")).status_code == 200
+
+    teacher_headers = await _create_teacher(client, admin_headers)
+    team = await client.post(
+        "/api/teams",
+        json={"competition_id": comp_id, "name": "未来赛程测试队"},
+        headers=captain_headers,
+    )
+    assert team.status_code == 201, team.text
+    assert team.json()["school"] == "浙江树人学院"  # 未填学校 → 继承队长账号学校
+    team_id = team.json()["id"]
+
+    enr = await client.post(
+        "/api/enrollments",
+        json={"competition_id": comp_id, "team_id": team_id},
+        headers=captain_headers,
+    )
+    assert enr.status_code == 201, enr.text
+    enr_id = enr.json()["id"]
+    approved_enr = await client.post(
+        f"/api/enrollments/{enr_id}/review",
+        json={"status": "APPROVED", "comment": "资格通过"},
+        headers=admin_headers,
+    )
+    assert approved_enr.status_code == 200, approved_enr.text
+
+    for target in (
+        "REGISTRATION_CLOSED",
+        "QUALIFICATION_REVIEW",
+        "RUNNING",
+        "SUBMISSION_OPEN",
+    ):
+        tr = await _transition(target)
+        assert tr.status_code == 200, tr.text
+
+    sub = await client.post(
+        f"/api/submissions/by-enrollment/{enr_id}", headers=captain_headers
+    )
+    assert sub.status_code == 201, sub.text
+    sub_id = sub.json()["id"]
+    ver = await client.post(
+        f"/api/submissions/{sub_id}/versions",
+        files={"file": ("early_paper.md", PAPER, "text/markdown")},
+        headers=captain_headers,
+    )
+    assert ver.status_code == 201, ver.text
+
+    # 提交开放时间在 7 天后，但赛事已处于 SUBMISSION_OPEN：允许提前送学校审核
+    sent = await client.post(
+        f"/api/submissions/{sub_id}/request-school-review", headers=captain_headers
+    )
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["school_review_status"] == "PENDING"
+
+    # 同校教师审核队列立即可见（队伍学校继承生效）
+    queue = await client.get(
+        "/api/submissions/school-review/queue",
+        params={"competition_id": comp_id, "school_review_status": "PENDING"},
+        headers=teacher_headers,
+    )
+    assert queue.status_code == 200, queue.text
+    assert [r["team_name"] for r in queue.json()] == ["未来赛程测试队"]
+
+    # 教师未审核前专家端看不到
+    assert (
+        await client.get(
+            f"/api/competitions/{comp_id}/submitted-papers", headers=judge_headers
+        )
+    ).json() == []
+
+    approved = await client.post(
+        f"/api/submissions/{sub_id}/school-review",
+        json={"status": "APPROVED", "comment": "格式规范、脱敏合规，通过。"},
+        headers=teacher_headers,
+    )
+    assert approved.status_code == 200, approved.text
+
+    # 提交开放时间未到也可正式提交（SUBMISSION_OPEN 且未过截止时间）
+    submitted = await client.post(
+        f"/api/submissions/{sub_id}/submit", headers=captain_headers
+    )
+    assert submitted.status_code == 200, submitted.text
+    assert submitted.json()["status"] == "SUBMITTED"
+
+    pool = await client.get(
+        f"/api/competitions/{comp_id}/submitted-papers", headers=judge_headers
+    )
+    assert pool.status_code == 200, pool.text
+    assert len(pool.json()) == 1
+    assert pool.json()[0]["can_review"] is True
