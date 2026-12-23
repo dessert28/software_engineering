@@ -137,14 +137,14 @@ export default function JudgeTasksPage() {
             options={(comps.data ?? []).map((c) => ({ value: c.id, label: c.title }))}
           />
           <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-            学生正式提交的论文会出现在这里（已隐藏队伍、学校与原始文件名）；领取后进入匿名打分，评分提交即留档。
+            仅显示已正式提交且通过教师端学校审核的论文（已隐藏队伍、学校与原始文件名）；教师审核通过前不会出现。领取后进入匿名打分，评分提交即留档。
           </Typography.Text>
         </Space>
         <List
           style={{ marginTop: 12 }}
           loading={pool.isLoading}
           dataSource={pool.data ?? []}
-          locale={{ emptyText: <Empty description="该赛事暂无学生提交的论文" /> }}
+          locale={{ emptyText: <Empty description="该赛事暂无通过学校审核并正式提交的论文" /> }}
           renderItem={(r) => {
             const scored = r.my_task_status === 'SUBMITTED'
             const claimedTask =

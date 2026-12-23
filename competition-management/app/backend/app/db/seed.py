@@ -1131,8 +1131,8 @@ async def seed_event_demo_submissions(session: AsyncSession) -> int:
         session.add(version)
         await session.flush()
         submission.current_version_id = version.id
-        if not submit:
-            submission.school_reviewed_version_id = version.id
+        # 记录送审/已审核的版本号（正式提交示例：校审通过即当前版本；待审示例：送审版本）
+        submission.school_reviewed_version_id = version.id
 
     await session.flush()
     return len(samples)

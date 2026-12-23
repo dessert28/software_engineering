@@ -60,6 +60,7 @@ from app.services.notify import notify_users
 from app.services.rules import (
     compute_total,
     ensure_not_paused,
+    expert_visibility_block,
     mark_overdue,
     parse_rubric,
 )
@@ -164,6 +165,12 @@ async def create_review_task(
     enr = await session.get(Enrollment, sub.enrollment_id)
     if enr is None or enr.competition_id != payload.competition_id:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "该提交不属于此赛事")
+    if comp.require_school_review:
+        block = expert_visibility_block(comp, sub)
+        if block:
+            raise HTTPException(
+                status.HTTP_409_CONFLICT, f"{block}，暂不可分配评审任务"
+            )
 
     reviewer = await session.get(User, payload.reviewer_id)
     if reviewer is None or reviewer.role != Role.JUDGE.value:
@@ -266,6 +273,9 @@ async def claim_review_task(
     enr = await session.get(Enrollment, sub.enrollment_id)
     if enr is None or enr.competition_id != payload.competition_id:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "该提交不属于此赛事")
+    block = expert_visibility_block(comp, sub)
+    if block:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"{block}，暂不可评阅")
 
     if user.role == Role.JUDGE.value and not user.can_review:
         raise HTTPException(status.HTTP_409_CONFLICT, "该专家账号已停用，不能接收评审任务")
@@ -351,6 +361,10 @@ async def read_material(
     assert sub is not None
     comp = await session.get(Competition, task.competition_id)
     assert comp is not None
+    if comp.require_school_review:
+        block = expert_visibility_block(comp, sub)
+        if block:
+            raise HTTPException(status.HTTP_409_CONFLICT, block)
 
     version: SubmissionVersion | None = None
     if sub.current_version_id:
@@ -393,6 +407,11 @@ async def download_material(
     sub = await session.get(Submission, task.submission_id)
     if sub is None or not sub.current_version_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "当前提交暂无可下载文件")
+    comp = await session.get(Competition, task.competition_id)
+    if comp is not None and comp.require_school_review:
+        block = expert_visibility_block(comp, sub)
+        if block:
+            raise HTTPException(status.HTTP_409_CONFLICT, block)
 
     version = await session.get(SubmissionVersion, sub.current_version_id)
     if version is None:
@@ -435,6 +454,12 @@ async def submit_score(
     comp = await session.get(Competition, task.competition_id)
     assert comp is not None
     ensure_not_paused(comp)
+    if comp.require_school_review:
+        sub = await session.get(Submission, task.submission_id)
+        if sub is not None:
+            block = expert_visibility_block(comp, sub)
+            if block:
+                raise HTTPException(status.HTTP_409_CONFLICT, f"{block}，暂不可提交评分")
     rubric = parse_rubric(comp.rule_profile, RUBRIC_ITEMS)
 
     # 必填项校验：评语至少 10 字

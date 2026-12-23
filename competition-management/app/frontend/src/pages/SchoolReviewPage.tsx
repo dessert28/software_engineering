@@ -74,7 +74,7 @@ export default function SchoolReviewPage() {
   }, [comps.data, cid])
   const submittedPapers = useQuery({
     queryKey: ['submitted-papers', cid],
-    queryFn: () => api.submittedPapers(cid!),
+    queryFn: () => api.submittedPapers(cid!, true),
     enabled: !!cid,
   })
   const queue = useQuery({
@@ -164,23 +164,63 @@ export default function SchoolReviewPage() {
             </Typography.Text>
           </Space>
           <Typography.Text type="secondary" style={{ fontSize: 11 }}>
-            提交时间：{r.submitted_at ? new Date(r.submitted_at).toLocaleString('zh-CN') : '—'}
+            {r.submitted_at
+              ? `正式提交：${new Date(r.submitted_at).toLocaleString('zh-CN')}`
+              : r.school_review_status === 'PENDING'
+                ? '学生已送学校审核，等待教师审核'
+                : r.school_review_status === 'APPROVED'
+                  ? '校审已通过，等待学生点击正式提交'
+                  : r.school_review_status === 'REJECTED'
+                    ? '学校审核已退回，等待学生修改重传'
+                    : '尚未正式提交'}
           </Typography.Text>
         </Space>
       ),
     },
     {
-      title: '状态',
+      title: '流程状态（教师审核 → 专家可见）',
       key: 'status',
-      width: 150,
-      render: (_, r) => (
-        <Space direction="vertical" size={2}>
-          <Tag color="success">{SUBMISSION_LABEL[r.status] ?? r.status}</Tag>
-          <Tag color={SCHOOL_REVIEW_COLOR[r.school_review_status] ?? 'default'}>
-            {SCHOOL_REVIEW_LABEL[r.school_review_status] ?? r.school_review_status}
-          </Tag>
-        </Space>
-      ),
+      width: 230,
+      render: (_, r) => {
+        if (['SUBMITTED', 'LOCKED'].includes(r.status)) {
+          return (
+            <Space direction="vertical" size={2}>
+              <Tag color="success">已正式提交 · 专家端可评阅</Tag>
+              <Tag color={SCHOOL_REVIEW_COLOR[r.school_review_status] ?? 'default'}>
+                {SCHOOL_REVIEW_LABEL[r.school_review_status] ?? r.school_review_status}
+              </Tag>
+            </Space>
+          )
+        }
+        if (r.school_review_status === 'PENDING') {
+          return (
+            <Space direction="vertical" size={2}>
+              <Tag color="processing">待学校审核 · 专家端暂不可见</Tag>
+              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                请在上方校审队列点击「审核」
+              </Typography.Text>
+            </Space>
+          )
+        }
+        if (r.school_review_status === 'APPROVED') {
+          return (
+            <Space direction="vertical" size={2}>
+              <Tag color="blue">校审通过 · 待学生正式提交</Tag>
+              <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+                学生正式提交后专家端才可见
+              </Typography.Text>
+            </Space>
+          )
+        }
+        return (
+          <Space direction="vertical" size={2}>
+            <Tag color="error">学校审核已退回</Tag>
+            <Typography.Text type="secondary" style={{ fontSize: 11 }}>
+              等待学生修改后重新送审
+            </Typography.Text>
+          </Space>
+        )
+      },
     },
     {
       title: '操作',
@@ -414,10 +454,10 @@ export default function SchoolReviewPage() {
         size="small"
         title={
           <Space wrap>
-            <span>本赛事学生已提交论文</span>
+            <span>本赛事学生提交的论文（含待校审）</span>
             <Tag color="blue">{submittedPapers.data?.length ?? 0} 篇</Tag>
             <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              学生正式提交后在此可见，可查看正文与下载核验
+              学生上传并送审后教师即可查看/下载；须教师审核通过、学生正式提交后，专家端匿名评审池才可见
             </Typography.Text>
           </Space>
         }
@@ -429,7 +469,7 @@ export default function SchoolReviewPage() {
           columns={submittedColumns}
           dataSource={submittedPapers.data ?? []}
           pagination={false}
-          locale={{ emptyText: <Empty description="该赛事暂无学生正式提交的论文" /> }}
+          locale={{ emptyText: <Empty description="该赛事暂无学生提交的论文" /> }}
         />
       </Card>
 

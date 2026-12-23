@@ -10,7 +10,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -62,6 +62,7 @@ from app.services.notify import notify_users
 from app.services.rules import (
     PROBLEM_VISIBLE_STATES,
     allowed_next_states,
+    expert_visibility_block,
     validate_transition,
 )
 from app.services.scheduler import auto_advance_due
@@ -861,33 +862,63 @@ def _paper_code(submission_id: str) -> str:
 )
 async def list_submitted_papers(
     competition_id: str,
+    include_pending: bool = Query(
+        default=False,
+        description="教师端同时显示待学校审核 / 已通过待正式提交的作品（学生已送审）",
+    ),
     session: AsyncSession = Depends(get_session),
     user: User = Depends(_staff),
 ) -> list[SubmittedPaperOut]:
-    """列出该赛事下学生队伍「正式提交」的论文。
+    """列出该赛事下学生队伍提交的论文。
 
-    - 教师 / 管理员：返回队伍名、学校、文件名与正文预览，可下载核验；
-    - 评审专家：返回匿名编号与评审状态（双盲，不含队伍身份与原始文件名），
-      未领取的可点击领取评审任务后进入匿名打分。
+    - 教师：返回队伍名、学校、文件名与正文预览，可下载核验；传 include_pending=true
+      时同时返回「已送学校审核 / 校审通过待正式提交」的作品，方便教师先看到并审核；
+    - 管理员：返回已正式提交论文（队伍、学校、文件名与正文预览）；
+    - 评审专家：只返回**已正式提交且通过教师端学校审核**的匿名论文（双盲，不含
+      队伍身份与原始文件名）；未通过校审的作品不会出现在专家端。
     """
-    await _get_competition(session, competition_id)
+    comp = await _get_competition(session, competition_id)
+    is_judge = user.role == Role.JUDGE.value
+    is_teacher = user.role == Role.TEACHER.value
+    conditions = [Enrollment.competition_id == competition_id]
+    if is_teacher and include_pending:
+        conditions.append(
+            or_(
+                Submission.status.in_(
+                    (SubmissionStatus.SUBMITTED.value, SubmissionStatus.LOCKED.value)
+                ),
+                and_(
+                    Submission.status == SubmissionStatus.DRAFT.value,
+                    Submission.school_review_status.in_(
+                        (
+                            SchoolReviewStatus.PENDING.value,
+                            SchoolReviewStatus.APPROVED.value,
+                            SchoolReviewStatus.REJECTED.value,
+                        )
+                    ),
+                ),
+            )
+        )
+    else:
+        conditions.append(
+            Submission.status.in_(
+                (SubmissionStatus.SUBMITTED.value, SubmissionStatus.LOCKED.value)
+            )
+        )
     stmt = (
         select(Submission, Enrollment, Team, SubmissionVersion, BlobObject)
         .join(Enrollment, Submission.enrollment_id == Enrollment.id)
         .join(Team, Enrollment.team_id == Team.id)
         .outerjoin(SubmissionVersion, Submission.current_version_id == SubmissionVersion.id)
         .outerjoin(BlobObject, SubmissionVersion.blob_id == BlobObject.id)
-        .where(
-            Enrollment.competition_id == competition_id,
-            Submission.status.in_(
-                (SubmissionStatus.SUBMITTED.value, SubmissionStatus.LOCKED.value)
-            ),
-        )
+        .where(*conditions)
         .order_by(Submission.submitted_at.desc(), Submission.created_at.desc())
     )
     rows = (await session.execute(stmt)).all()
+    if is_judge:
+        # 必须先过教师端学校审核：未通过校审（或校审通过的不是当前版本）不向专家端展示
+        rows = [row for row in rows if expert_visibility_block(comp, row[0]) is None]
 
-    is_judge = user.role == Role.JUDGE.value
     task_map: dict[str, ReviewTask] = {}
     if is_judge and rows:
         submission_ids = [sub.id for sub, _, _, _, _ in rows]
@@ -983,8 +1014,20 @@ async def download_submitted_paper(
     sub = await session.get(Submission, submission_id)
     if sub is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "提交记录不存在")
-    if sub.status not in (SubmissionStatus.SUBMITTED.value, SubmissionStatus.LOCKED.value):
-        raise HTTPException(status.HTTP_409_CONFLICT, "该论文尚未正式提交")
+    in_school_review = (
+        sub.status == SubmissionStatus.DRAFT.value
+        and sub.school_review_status
+        in (
+            SchoolReviewStatus.PENDING.value,
+            SchoolReviewStatus.APPROVED.value,
+            SchoolReviewStatus.REJECTED.value,
+        )
+    )
+    if sub.status not in (
+        SubmissionStatus.SUBMITTED.value,
+        SubmissionStatus.LOCKED.value,
+    ) and not in_school_review:
+        raise HTTPException(status.HTTP_409_CONFLICT, "该论文尚未提交或送学校审核")
     enr = await session.get(Enrollment, sub.enrollment_id)
     if enr is None or enr.competition_id != competition_id:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "该作品不属于当前赛事")

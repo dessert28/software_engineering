@@ -672,7 +672,12 @@ async def decide_school_review(
     if user.role != Role.ADMIN.value and not await _is_teacher_for_team(session, user, team):
         raise HTTPException(status.HTTP_403_FORBIDDEN, "只能审核本校或本人指导队伍的作品")
 
-    if sub.status in (SubmissionStatus.SUBMITTED.value, SubmissionStatus.LOCKED.value):
+    # 已正式提交的作品不允许再改校审结论；但仍处于「待学校审核」的例外——
+    # 管理员特批提交可能绕过校审，必须允许教师补审通过后专家端才可见。
+    if (
+        sub.status in (SubmissionStatus.SUBMITTED.value, SubmissionStatus.LOCKED.value)
+        and sub.school_review_status != SchoolReviewStatus.PENDING.value
+    ):
         raise HTTPException(status.HTTP_409_CONFLICT, "作品已正式提交，不能变更学校审核状态")
     if not sub.current_version_id:
         raise HTTPException(status.HTTP_409_CONFLICT, "该作品尚未上传任何版本")

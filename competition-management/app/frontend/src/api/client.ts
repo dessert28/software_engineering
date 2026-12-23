@@ -997,8 +997,10 @@ export const api = {
   competitions: () => request<Competition[]>('/competitions'),
   /** 仅 2027 年起 5 类论文库评级赛事（学生/教师/专家/管理员统一比赛选项） */
   competitionOptions: () => request<Competition[]>('/competitions?event_only=true'),
-  submittedPapers: (cid: string) =>
-    request<SubmittedPaper[]>(`/competitions/${cid}/submitted-papers`),
+  submittedPapers: (cid: string, includePending = false) =>
+    request<SubmittedPaper[]>(
+      `/competitions/${cid}/submitted-papers${includePending ? '?include_pending=true' : ''}`,
+    ),
   downloadSubmittedPaper: (cid: string, submissionId: string) =>
     downloadBlob(
       `/api/competitions/${cid}/submitted-papers/${submissionId}/download`,

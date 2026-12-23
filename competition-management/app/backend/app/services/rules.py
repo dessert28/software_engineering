@@ -16,6 +16,7 @@ from app.core.constants import (
     STATE_TRANSITIONS,
     CompetitionState,
     ReviewTaskStatus,
+    SchoolReviewStatus,
     ScoreAuthority,
     SubmissionStatus,
 )
@@ -105,6 +106,23 @@ def ensure_submittable(competition: Competition, submission: Submission) -> None
         raise HTTPException(status.HTTP_409_CONFLICT, "作品已提交，如需修改请先撤回")
     if not is_submission_open(competition):
         raise HTTPException(status.HTTP_409_CONFLICT, "当前不在提交时间窗内")
+
+
+def expert_visibility_block(competition: Competition, submission: Submission) -> str | None:
+    """专家端是否能看到并评阅该作品：返回 None 表示可见，否则返回不可见原因。
+
+    规则：作品必须已正式提交；赛事开启「提交前学校审核」时，当前版本还必须已由
+    教师端审核通过（school_review_status=APPROVED 且 reviewed_version == current_version）。
+    教师端审核通过前，专家端匿名评审池、领取任务、匿名材料与评分均不可见/不可用。
+    """
+    if submission.status not in (SubmissionStatus.SUBMITTED.value, SubmissionStatus.LOCKED.value):
+        return "该论文尚未正式提交"
+    if competition.require_school_review and (
+        submission.school_review_status != SchoolReviewStatus.APPROVED.value
+        or submission.school_reviewed_version_id != submission.current_version_id
+    ):
+        return "该论文尚未通过教师端学校审核（审核通过后专家端才可见）"
+    return None
 
 
 def ensure_version_before_deadline(competition: Competition, now: datetime | None = None) -> None:
