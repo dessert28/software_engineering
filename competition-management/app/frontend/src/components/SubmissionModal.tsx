@@ -67,12 +67,13 @@ export default function SubmissionModal({
   const [file, setFile] = useState<File | null>(null)
   const [note, setNote] = useState('')
   const [downloadingId, setDownloadingId] = useState<string | null>(null)
-  const [selfChecks, setSelfChecks] = useState<string[]>([])
+  // 脱敏与规范自检默认视为已确认（仅作提醒，不阻塞「提交学校审核 / 正式提交」按钮）
+  const [selfChecks, setSelfChecks] = useState<string[]>(['anon', 'structure', 'integrity'])
 
   useEffect(() => {
     setFile(null)
     setNote('')
-    setSelfChecks([])
+    setSelfChecks(['anon', 'structure', 'integrity'])
   }, [submission?.id])
 
   const detail = useQuery({
@@ -174,7 +175,6 @@ export default function SubmissionModal({
     current.school_review_status === 'PENDING' &&
     current.school_reviewed_version_id === current.current_version_id
 
-  const checklistComplete = selfChecks.length === 3
   const needsSchoolGate = requireSchoolReview && !schoolApprovedForCurrent
   const isFinalSubmitted = current.status === 'SUBMITTED' || current.status === 'LOCKED'
 
@@ -486,7 +486,7 @@ export default function SubmissionModal({
             >
               <Typography.Text strong style={{ fontSize: 13, display: 'block', marginBottom: 6 }}>
                 <SafetyCertificateOutlined style={{ color: '#0d9488', marginRight: 6 }} />
-                数模论文脱敏与规范自检（送校审 / 正式提交前必勾）
+                数模论文脱敏与规范自检（默认已确认，可按实际情况取消勾选）
               </Typography.Text>
               <Checkbox.Group
                 value={selfChecks}
@@ -530,8 +530,7 @@ export default function SubmissionModal({
                 disabled={
                   current.versions.length === 0 ||
                   schoolPendingForCurrent ||
-                  schoolApprovedForCurrent ||
-                  !checklistComplete
+                  schoolApprovedForCurrent
                 }
                 loading={requestSchoolReview.isPending}
                 onClick={() => requestSchoolReview.mutate()}
@@ -553,8 +552,7 @@ export default function SubmissionModal({
                   !canUpload ||
                   current.versions.length === 0 ||
                   isFinalSubmitted ||
-                  needsSchoolGate ||
-                  !checklistComplete
+                  needsSchoolGate
                 }
                 onClick={() => submit.mutate()}
               >
@@ -568,12 +566,6 @@ export default function SubmissionModal({
               </Button>
             )}
           </Space>
-
-          {canSubmitFinal && !isFinalSubmitted && !checklistComplete && canUpload && (
-            <Typography.Text type="secondary" style={{ fontSize: 12 }}>
-              请先勾选上方 3 项脱敏与规范自检
-            </Typography.Text>
-          )}
         </Space>
       </Space>
     </Modal>
